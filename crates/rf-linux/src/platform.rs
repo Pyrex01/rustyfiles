@@ -4439,8 +4439,10 @@ pub mod openrules {
 pub mod organize {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-    use rf_core::organize::{FileFact, FileKind, ProtectedPaths, Step};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    use rf_core::organize::safety::{ProtectedPaths, is_partial_download};
+    use rf_core::organize::{Dest, FileFact, FileKind, Step, numbered_name};
 
     pub trait Recycler {
         fn can_recycle(&self, path: &Path) -> bool;
@@ -4454,16 +4456,33 @@ pub mod organize {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum Why { Gone, NotAFile, Hidden, Partial, OutsideRoot, Link, InUse, TooYoung, NoRecycleBin, BinRefuses, Changed }
     impl Why {
-        pub fn text(self) -> &'static str { "" }
-        pub fn retry_later(self) -> bool { false }
+        pub fn text(self) -> &'static str {
+            match self {
+                Why::Gone => "Dosya artık yok",
+                Why::NotAFile => "Dosya değil",
+                Why::Hidden => "Gizli ya da sistem dosyası",
+                Why::Partial => "Henüz yazılıyor (kısmi indirme)",
+                Why::OutsideRoot => "İzlenen klasörün dışında",
+                Why::Link => "Bağlantı (sembolik) dosya",
+                Why::InUse => "Başka bir uygulama kullanıyor",
+                Why::TooYoung => "Az önce değişti: biraz beklenecek",
+                Why::NoRecycleBin => "Bu sürücüde Geri Dönüşüm Kutusu yok",
+                Why::BinRefuses => "Geri Dönüşüm Kutusu kapalı ya da bu dosya için fazla büyük",
+                Why::Changed => "Planlandıktan sonra değişti",
+            }
+        }
+        /// Worth trying again after a while.
+        pub fn retry_later(self) -> bool {
+            matches!(self, Why::InUse | Why::TooYoung | Why::Changed)
+        }
     }
 
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Skip { pub path: PathBuf, pub why: Why }
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Failure { pub path: PathBuf, pub message: String }
 
-    #[derive(Debug, Clone, Default)]
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub struct Record {
         pub token: u64,
         pub moves: Vec<(PathBuf, PathBuf)>,
@@ -4483,44 +4502,540 @@ pub mod organize {
         pub cancelled: bool,
     }
     impl Report {
-        pub fn retry_later(&self) -> Vec<PathBuf> { Vec::new() }
+        /// Files to look at again later (in use, changed a moment ago).
+        pub fn retry_later(&self) -> Vec<PathBuf> {
+            self.skipped.iter().filter(|s| s.why.retry_later()).map(|s| s.path.clone()).collect()
+        }
     }
 
-    #[derive(Debug, Clone)]
+    #[derive(Debug, Clone, Copy)]
     pub struct RunOptions { pub automatic: bool, pub cap: usize, pub now_ms: i64 }
     impl RunOptions {
         pub fn manual(now_ms: i64) -> Self { Self { automatic: false, cap: usize::MAX, now_ms } }
         pub fn automatic(now_ms: i64) -> Self { Self { automatic: true, cap: AUTO_CAP, now_ms } }
     }
 
-    pub struct ShellRecycler { pub tracker: Arc<crate::fileops::Tracker> }
-    impl Recycler for ShellRecycler {
-        fn can_recycle(&self, _path: &Path) -> bool { false }
-        fn recycle(&self, _paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
-            anyhow::bail!("not implemented on Linux yet")
+    /// Whether `path` is on a local file system (not NFS, SMB, AFS and the like): a network share
+    /// has no freedesktop trash we can safely rely on.
+    fn on_local_filesystem(path: &Path) -> bool {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let mut probe = path;
+        loop {
+            if let Ok(c) = CString::new(probe.as_os_str().as_bytes()) {
+                let mut v: libc::statfs = unsafe { std::mem::zeroed() };
+                if unsafe { libc::statfs(c.as_ptr(), &mut v) } == 0 {
+                    let ty = v.f_type as u64;
+                    return !matches!(ty, 0x6969 | 0xff534d42 | 0xfe534d42 | 0x73757245 | 0x5346414f | 0x65735546);
+                }
+            }
+            match probe.parent() {
+                Some(p) if p != probe && !p.as_os_str().is_empty() => probe = p,
+                _ => return true,
+            }
         }
     }
 
-    #[derive(Debug, Clone, Copy, Default)]
-    pub struct BinSettings { pub disabled: bool, pub max_bytes: Option<u64>, pub drive_bytes: u64 }
-    pub fn bin_accepts(_s: BinSettings, _size: u64) -> bool { false }
-    pub fn bin_settings(_path: &Path) -> BinSettings { BinSettings::default() }
-    pub fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> { crate::fileops::rename_no_replace(from, to) }
-    pub fn run(_steps: &[Step], _opts: &RunOptions, _recycler: &dyn Recycler, _progress: &dyn Fn(usize, usize, &str), _cancel: &AtomicBool) -> Report {
-        Report::default()
+    /// The shell's Recycle Bin, with the progress of a Status Center job.
+    pub struct ShellRecycler { pub tracker: Arc<crate::fileops::Tracker> }
+    impl Recycler for ShellRecycler {
+        fn can_recycle(&self, path: &Path) -> bool { on_local_filesystem(path) }
+        fn bin_takes(&self, path: &Path) -> bool {
+            bin_accepts(bin_settings(path), std::fs::metadata(path).map_or(0, |m| m.len()))
+        }
+        fn recycle(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+            let before = self.tracker.results.lock().unwrap().len();
+            // `false`: to the trash, never permanently
+            crate::fileops::delete_tracked(paths, false, self.tracker.clone())?;
+            let results = self.tracker.results.lock().unwrap();
+            Ok(results[before.min(results.len())..].to_vec())
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+    pub struct BinSettings {
+        pub disabled: bool,
+        pub max_bytes: Option<u64>,
+        pub drive_bytes: u64,
+    }
+
+    /// Would the bin take a file of this size? When the drive has no custom maximum the default
+    /// is about a tenth of the drive; a bigger file is not recycled either, to be safe.
+    pub fn bin_accepts(s: BinSettings, size: u64) -> bool {
+        if s.disabled {
+            return false;
+        }
+        match (s.max_bytes, s.drive_bytes) {
+            (Some(max), _) => size <= max,
+            (None, 0) => true,
+            (None, drive) => size <= drive / 10,
+        }
+    }
+
+    /// Reads the trash settings of the file system `path` is on (read only: nothing is written).
+    pub fn bin_settings(path: &Path) -> BinSettings {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let mut out = BinSettings::default();
+        let mut probe = path;
+        loop {
+            if let Ok(c) = CString::new(probe.as_os_str().as_bytes()) {
+                let mut v: libc::statvfs = unsafe { std::mem::zeroed() };
+                if unsafe { libc::statvfs(c.as_ptr(), &mut v) } == 0 {
+                    out.drive_bytes = (v.f_blocks as u64).saturating_mul(v.f_frsize as u64);
+                    break;
+                }
+            }
+            match probe.parent() {
+                Some(p) if p != probe && !p.as_os_str().is_empty() => probe = p,
+                _ => break,
+            }
+        }
+        out
+    }
+
+    static COPY_TOKENS: AtomicU64 = AtomicU64::new(1);
+
+    /// A move to another file system: copy to a `.part` name nobody else uses, rename that into
+    /// place without replacing anything, and only then remove the source.
+    pub(crate) fn copy_then_remove(from: &Path, to: &Path) -> std::io::Result<()> {
+        if exists(to) {
+            return Err(std::io::ErrorKind::AlreadyExists.into());
+        }
+        let dir = to.parent().unwrap_or(Path::new(""));
+        let tmp = dir.join(format!(".rf-moving-{}-{}.part", std::process::id(), COPY_TOKENS.fetch_add(1, Ordering::Relaxed)));
+        if let Err(e) = std::fs::copy(from, &tmp) {
+            remove_own_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = move_no_replace(&tmp, to) {
+            remove_own_file(&tmp);
+            return Err(e);
+        }
+        if let Err(e) = remove_source(from) {
+            remove_own_file(to);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn remove_source(from: &Path) -> std::io::Result<()> {
+        std::fs::remove_file(from)
+    }
+
+    fn remove_own_file(p: &Path) {
+        let _ = std::fs::remove_file(p);
+    }
+
+    fn remove_empty_dir(p: &Path) {
+        let _ = std::fs::remove_dir(p);
+    }
+
+    /// `std::fs::rename` replaces an existing target; this fails instead (and moves across file systems).
+    pub fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+        match crate::fileops::rename_no_replace(from, to) {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(libc::EXDEV) => copy_then_remove(from, to),
+            // a file system without RENAME_NOREPLACE (some FUSE ones): plain rename when nothing is there
+            Err(e) if matches!(e.raw_os_error(), Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)) => {
+                if exists(to) {
+                    return Err(std::io::ErrorKind::AlreadyExists.into());
+                }
+                std::fs::rename(from, to)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn is_link_meta(m: &std::fs::Metadata) -> bool {
+        m.file_type().is_symlink()
+    }
+
+    /// Does this listing entry need a second look to be called a link?
+    fn entry_is_link(dir: &Path, e: &rf_core::Entry) -> bool {
+        e.is_symlink() && std::fs::symlink_metadata(dir.join(&*e.name)).map_or(true, |m| is_link_meta(&m))
+    }
+
+    /// A file another program is writing may fail to open for reading with ETXTBSY.
+    fn free_to_take(path: &Path) -> bool {
+        match std::fs::OpenOptions::new().read(true).open(path) {
+            Ok(_) => true,
+            Err(e) => e.raw_os_error() != Some(libc::ETXTBSY),
+        }
+    }
+
+    fn time_ms(t: std::io::Result<std::time::SystemTime>) -> i64 {
+        t.ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_millis() as i64)
+    }
+
+    fn hidden_name(name: &str) -> bool {
+        name.starts_with('.')
+    }
+
+    /// The checks every step passes just before it runs (the plan may be minutes old).
+    fn inspect(step: &Step, opts: &RunOptions) -> Result<(), Why> {
+        let src = &step.source;
+        let meta = std::fs::symlink_metadata(src).map_err(|_| Why::Gone)?;
+        if is_link_meta(&meta) {
+            return Err(Why::Link);
+        }
+        if meta.is_dir() {
+            return Err(Why::NotAFile);
+        }
+        let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if hidden_name(&name) {
+            return Err(Why::Hidden);
+        }
+        if is_partial_download(&name) {
+            return Err(Why::Partial);
+        }
+        let parent = src.parent().unwrap_or(Path::new(""));
+        if !(parent == step.root || (step.subfolders && parent.starts_with(&step.root))) {
+            return Err(Why::OutsideRoot);
+        }
+        if let Some(why) = bad_ancestor(src, &step.root) {
+            return Err(why);
+        }
+        if step.modified_ms > 0 && (meta.len() != step.size || (time_ms(meta.modified()) - step.modified_ms).abs() > 1000) {
+            return Err(Why::Changed);
+        }
+        if !free_to_take(src) {
+            return Err(Why::InUse);
+        }
+        if opts.automatic {
+            let newest = time_ms(meta.modified()).max(time_ms(meta.created()));
+            if newest > 0 && opts.now_ms - newest < SETTLE_MS {
+                return Err(Why::TooYoung);
+            }
+        }
+        Ok(())
+    }
+
+    /// The folders from the file's own up to (not including) the watched folder: any that is
+    /// hidden or a link makes the file off limits.
+    fn bad_ancestor(src: &Path, root: &Path) -> Option<Why> {
+        let mut cur = src.parent();
+        while let Some(dir) = cur {
+            if dir == root || !dir.starts_with(root) {
+                break;
+            }
+            match std::fs::symlink_metadata(dir) {
+                Ok(m) => {
+                    if is_link_meta(&m) {
+                        return Some(Why::Link);
+                    }
+                    if dir.file_name().is_some_and(|n| hidden_name(&n.to_string_lossy())) {
+                        return Some(Why::Hidden);
+                    }
+                }
+                Err(_) => return Some(Why::Gone),
+            }
+            cur = dir.parent();
+        }
+        None
+    }
+
+    /// Creates `dir` and its missing parents; the ones that were missing go into `created`.
+    fn ensure_dir(dir: &Path, created: &mut Vec<PathBuf>) -> std::io::Result<()> {
+        let mut missing = Vec::new();
+        let mut cur = dir;
+        loop {
+            match std::fs::symlink_metadata(cur) {
+                Ok(m) => {
+                    if !m.is_dir() && missing.is_empty() {
+                        return Err(std::io::Error::other("Hedef bir klasör değil, aynı adlı bir dosya var"));
+                    }
+                    break;
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                Err(_) => {
+                    missing.push(cur.to_path_buf());
+                    match cur.parent() {
+                        Some(p) if !p.as_os_str().is_empty() => cur = p,
+                        _ => break,
+                    }
+                }
+            }
+        }
+        if missing.is_empty() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(dir)?;
+        created.extend(missing.into_iter().rev());
+        Ok(())
+    }
+
+    static TOKENS: AtomicU64 = AtomicU64::new(1);
+
+    /// Runs the steps. `progress(done, total, name)` is called before each one; `cancel` is looked
+    /// at between steps.
+    pub fn run(steps: &[Step], opts: &RunOptions, recycler: &dyn Recycler, progress: &dyn Fn(usize, usize, &str), cancel: &AtomicBool) -> Report {
+        let mut rep = Report { record: Record { token: TOKENS.fetch_add(1, Ordering::Relaxed), ..Record::default() }, ..Report::default() };
+        let take = steps.len().min(opts.cap);
+        rep.deferred_by_cap = steps.len() - take;
+        let mut bin: Vec<&Step> = Vec::new();
+        for (i, st) in steps[..take].iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                rep.cancelled = true;
+                break;
+            }
+            let name = st.source.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            progress(i, take, &name);
+            if let Err(why) = inspect(st, opts) {
+                rep.skipped.push(Skip { path: st.source.clone(), why });
+                continue;
+            }
+            match &st.dest {
+                Dest::Recycle => {
+                    if !recycler.can_recycle(&st.source) {
+                        rep.skipped.push(Skip { path: st.source.clone(), why: Why::NoRecycleBin });
+                    } else if !recycler.bin_takes(&st.source) {
+                        rep.skipped.push(Skip { path: st.source.clone(), why: Why::BinRefuses });
+                    } else {
+                        bin.push(st);
+                    }
+                }
+                Dest::Move(dest) => match do_move(&st.source, dest, &mut rep.record.created_dirs) {
+                    Ok(done) => rep.record.moves.push((st.source.clone(), done)),
+                    Err(e) => rep.failed.push(Failure { path: st.source.clone(), message: e }),
+                },
+            }
+        }
+        // The bin goes last, in one go, which can be long after the first check: every file is
+        // looked at once more right before it is sent.
+        let mut checked: Vec<&Step> = Vec::new();
+        if !rep.cancelled {
+            for st in bin {
+                match inspect(st, opts) {
+                    Ok(()) => checked.push(st),
+                    Err(why) => rep.skipped.push(Skip { path: st.source.clone(), why }),
+                }
+            }
+        }
+        let bin = checked;
+        if !bin.is_empty() && !rep.cancelled {
+            let paths: Vec<PathBuf> = bin.iter().map(|s| s.source.clone()).collect();
+            progress(take, take, "");
+            match recycler.recycle(&paths) {
+                Ok(pairs) => {
+                    for p in &paths {
+                        if !pairs.iter().any(|(orig, _)| orig == p) {
+                            rep.failed.push(Failure { path: p.clone(), message: "Geri Dönüşüm Kutusu'na gönderilemedi".to_string() });
+                        }
+                    }
+                    rep.record.recycled = pairs;
+                }
+                Err(e) => {
+                    for p in paths {
+                        rep.failed.push(Failure { path: p, message: format!("{e:#}") });
+                    }
+                }
+            }
+        }
+        progress(take, take, "");
+        rep
+    }
+
+    /// Moves one file; a name that turns out to be taken (someone else was faster than the plan)
+    /// gets a number. Returns the path it ended up at.
+    fn do_move(src: &Path, dest: &Path, created: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
+        let made_before = created.len();
+        let r = move_into(src, dest, created);
+        if r.is_err() {
+            for d in created.drain(made_before..).rev() {
+                remove_empty_dir(&d);
+            }
+        }
+        r
+    }
+
+    fn move_into(src: &Path, dest: &Path, created: &mut Vec<PathBuf>) -> Result<PathBuf, String> {
+        if let Some(dir) = dest.parent() {
+            ensure_dir(dir, created).map_err(|e| format!("Hedef klasör oluşturulamadı: {e}"))?;
+        }
+        let dir = dest.parent().map(Path::to_path_buf).unwrap_or_default();
+        let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let mut target = dest.to_path_buf();
+        for n in 2..=60u32 {
+            match move_no_replace(src, &target) {
+                Ok(()) => return Ok(target),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => target = dir.join(numbered_name(&name, n)),
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Err("Hedefte aynı ad bulundu".to_string())
     }
 
     #[derive(Debug, Clone, Default)]
     pub struct UndoReport { pub restored: usize, pub failed: Vec<Failure> }
-    pub fn undo_moves(_rec: &Record) -> UndoReport { UndoReport::default() }
-    pub fn redo_moves(_rec: &Record) -> UndoReport { UndoReport::default() }
-    pub fn scan(_root: &Path, _subfolders: bool, _classify: fn(&str) -> FileKind, _protected: &ProtectedPaths, _cancelled: &dyn Fn() -> bool) -> Vec<FileFact> {
-        Vec::new()
+
+    /// Puts the moved files back (newest first) and removes the folders the run made, when they are
+    /// empty again. A file that is gone, or whose old place has been taken, is left and listed.
+    pub fn undo_moves(rec: &Record) -> UndoReport {
+        let mut out = UndoReport::default();
+        for (from, to) in rec.moves.iter().rev() {
+            let fail = |out: &mut UndoReport, m: &'static str| out.failed.push(Failure { path: to.clone(), message: m.to_string() });
+            if std::fs::symlink_metadata(to).is_err() {
+                fail(&mut out, "Dosya artık yok");
+                continue;
+            }
+            if std::fs::symlink_metadata(from).is_ok() {
+                fail(&mut out, "Eski yeri başka bir dosya tutuyor");
+                continue;
+            }
+            if let Some(dir) = from.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            match move_no_replace(to, from) {
+                Ok(()) => out.restored += 1,
+                Err(e) => out.failed.push(Failure { path: to.clone(), message: e.to_string() }),
+            }
+        }
+        for d in rec.created_dirs.iter().rev() {
+            remove_empty_dir(d);
+        }
+        out
     }
-    pub fn facts_for_names(_dir: &Path, _names: &[String], _classify: fn(&str) -> FileKind) -> Vec<FileFact> { Vec::new() }
-    pub fn facts_for_paths(_paths: &[PathBuf], _classify: fn(&str) -> FileKind) -> Vec<FileFact> { Vec::new() }
-    pub fn folder_problem(_root: &Path) -> Option<String> { None }
-    pub fn exists(p: &Path) -> bool { p.exists() }
+
+    /// Does the moves of the record again (after an undo).
+    pub fn redo_moves(rec: &Record) -> UndoReport {
+        let mut out = UndoReport::default();
+        let mut created = Vec::new();
+        for (from, to) in &rec.moves {
+            if std::fs::symlink_metadata(from).is_err() || std::fs::symlink_metadata(to).is_ok() {
+                out.failed.push(Failure { path: from.clone(), message: "Dosya taşınamadı".to_string() });
+                continue;
+            }
+            let r = match to.parent() {
+                Some(dir) => ensure_dir(dir, &mut created).and_then(|_| move_no_replace(from, to)),
+                None => move_no_replace(from, to),
+            };
+            match r {
+                Ok(()) => out.restored += 1,
+                Err(e) => out.failed.push(Failure { path: from.clone(), message: e.to_string() }),
+            }
+        }
+        out
+    }
+
+    fn fact_of_entry(dir: &Path, e: &rf_core::Entry, classify: fn(&str) -> FileKind) -> FileFact {
+        let path = dir.join(&*e.name);
+        let mut f = FileFact::new(path, e.size, e.modified_ms, e.created_ms, classify(&e.ext));
+        f.hidden = e.is_hidden() || e.is_system();
+        f
+    }
+
+    /// Every file of `root` (and of the folders below it, with `subfolders`) as facts. Links to
+    /// folders are not entered; hidden folders and the app's own folders are skipped.
+    /// `cancelled` is polled between batches.
+    pub fn scan(root: &Path, subfolders: bool, classify: fn(&str) -> FileKind, protected: &ProtectedPaths, cancelled: &dyn Fn() -> bool) -> Vec<FileFact> {
+        let mut facts = Vec::new();
+        let mut stack: Vec<(PathBuf, u32)> = vec![(root.to_path_buf(), 0)];
+        while let Some((dir, depth)) = stack.pop() {
+            if cancelled() {
+                break;
+            }
+            let mut subdirs = Vec::new();
+            let r = crate::listing::list_dir(&dir, 4096, cancelled, &mut |batch| {
+                for e in batch {
+                    if e.is_dir() {
+                        if subfolders && depth < 24 && !e.is_hidden() && !e.is_system() && !entry_is_link(&dir, &e) {
+                            subdirs.push(dir.join(&*e.name));
+                        }
+                    } else if !entry_is_link(&dir, &e) {
+                        facts.push(fact_of_entry(&dir, &e, classify));
+                    }
+                }
+            });
+            if let Err(e) = r {
+                log::debug!("organize scan {}: {e}", dir.display());
+            }
+            for d in subdirs {
+                if !protected.is_app_file(&d) {
+                    stack.push((d, depth + 1));
+                }
+            }
+        }
+        facts
+    }
+
+    /// Facts for some names of one folder (what a folder watcher reported): one `stat` each, names
+    /// that are gone or are folders drop out. The cost does not depend on the folder's size.
+    pub fn facts_for_names(dir: &Path, names: &[String], classify: fn(&str) -> FileKind) -> Vec<FileFact> {
+        let mut out = Vec::new();
+        for n in names {
+            if let Ok(Some(e)) = crate::listing::stat_entry(dir, n)
+                && !e.is_dir()
+                && !entry_is_link(dir, &e)
+            {
+                out.push(fact_of_entry(dir, &e, classify));
+            }
+        }
+        out
+    }
+
+    /// The same for full paths (the watcher of a folder with its subfolders).
+    pub fn facts_for_paths(paths: &[PathBuf], classify: fn(&str) -> FileKind) -> Vec<FileFact> {
+        let mut out = Vec::new();
+        for p in paths {
+            let (Some(dir), Some(name)) = (p.parent(), p.file_name()) else { continue };
+            out.extend(facts_for_names(dir, &[name.to_string_lossy().into_owned()], classify));
+        }
+        out
+    }
+
+    /// Can the folder be opened to list its files? `None`: yes. Otherwise the reason from the system.
+    pub fn folder_problem(root: &Path) -> Option<String> {
+        std::fs::read_dir(root).err().map(|e| e.to_string())
+    }
+
+    /// Does something exist at `p` (a file, a folder, a broken link)?
+    pub fn exists(p: &Path) -> bool {
+        std::fs::symlink_metadata(p).is_ok()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn bin_settings_and_acceptance() {
+            let on = BinSettings { disabled: false, max_bytes: Some(100 << 20), drive_bytes: 1 << 40 };
+            assert!(bin_accepts(on, 100 << 20));
+            assert!(!bin_accepts(on, (100 << 20) + 1));
+            assert!(!bin_accepts(BinSettings { disabled: true, ..on }, 1));
+            let dflt = BinSettings { disabled: false, max_bytes: None, drive_bytes: 1000 };
+            assert!(bin_accepts(dflt, 100) && !bin_accepts(dflt, 101));
+            assert!(bin_accepts(BinSettings::default(), u64::MAX));
+            let d = std::env::temp_dir();
+            assert!(bin_settings(&d).drive_bytes > 0);
+        }
+
+        #[test]
+        fn facts_and_scan_skip_hidden_and_links() {
+            let d = std::env::temp_dir().join(format!("rf-organize-linux-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(d.join("sub")).unwrap();
+            std::fs::write(d.join("a.txt"), b"a").unwrap();
+            std::fs::write(d.join(".hidden.txt"), b"h").unwrap();
+            std::fs::write(d.join("sub/b.txt"), b"b").unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(d.join("a.txt"), d.join("link.txt")).unwrap();
+            let classify = |ext: &str| if ext == "txt" { FileKind::Document } else { FileKind::Other };
+            let flat = scan(&d, false, classify, &ProtectedPaths::default(), &|| false);
+            assert_eq!(flat.len(), 2, "{flat:?}");
+            let deep = scan(&d, true, classify, &ProtectedPaths::default(), &|| false);
+            let names: Vec<&str> = deep.iter().map(|f| f.name.as_str()).collect();
+            assert!(names.contains(&"a.txt") && names.contains(&"b.txt"));
+            // Hidden files stay in the facts (flagged hidden, so no rule takes them); links are left out.
+            assert!(deep.iter().any(|f| f.name == ".hidden.txt" && f.hidden));
+            assert!(!names.contains(&"link.txt"));
+            let some = facts_for_names(&d, &["a.txt".to_string(), "nope.txt".to_string(), "sub".to_string()], classify);
+            assert_eq!(some.len(), 1);
+            assert_eq!(some[0].name, "a.txt");
+            let _ = std::fs::remove_dir_all(&d);
+        }
+    }
 }
 
 pub mod osver {
