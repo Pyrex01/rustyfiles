@@ -3676,7 +3676,10 @@ pub mod look {
     }
 
     pub mod decode {
+        use std::io::{Cursor, Read, Seek, SeekFrom};
         use std::path::Path;
+        use anyhow::{Context, anyhow};
+        use image::{AnimationDecoder, DynamicImage, ImageDecoder, RgbaImage};
         use crate::thumbs::Bgra;
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3697,24 +3700,660 @@ pub mod look {
             pub height: u32,
         }
 
-        pub fn is_raw(_ext: &str) -> bool { false }
-        pub fn decode_raw_preview(_path: &Path, _max_side: u32) -> Option<Decoded> { None }
-        pub fn dimensions(_path: &Path) -> Option<(u32, u32)> { None }
-        pub fn decode_full(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+        const RAW_EXTENSIONS: &[&str] =
+            &["arw", "cr2", "cr3", "crw", "dng", "erf", "kdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "raf", "raw", "rw2", "rwl", "sr2", "srf", "srw", "x3f"];
+
+        pub fn is_raw(ext: &str) -> bool {
+            RAW_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
         }
-        pub fn decode_picture(_path: &Path, _max_side: u32) -> anyhow::Result<Decoded> {
-            anyhow::bail!("image decode not implemented on Linux yet")
+
+        fn to_bgra(img: RgbaImage) -> Bgra {
+            let (width, height) = img.dimensions();
+            let mut data = img.into_raw();
+            for px in data.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            Bgra { width, height, data }
         }
-        pub fn decode_raw_detail(
-            _path: &Path,
-            _max_side: u32,
-            _preview_orientation: u8,
-            _preview_size: (u32, u32),
+
+        fn fit(w: u32, h: u32, max_side: u32) -> (u32, u32) {
+            let m = w.max(h);
+            if m <= max_side || m == 0 {
+                return (w, h);
+            }
+            let s = max_side as f64 / m as f64;
+            (((w as f64 * s).round() as u32).max(1), ((h as f64 * s).round() as u32).max(1))
+        }
+
+        fn shrink(img: RgbaImage, max_side: u32) -> RgbaImage {
+            let (w, h) = img.dimensions();
+            let (nw, nh) = fit(w, h, max_side);
+            if (nw, nh) == (w, h) { img } else { image::imageops::resize(&img, nw, nh, image::imageops::FilterType::Triangle) }
+        }
+
+        fn orient(img: DynamicImage, o: u8) -> DynamicImage {
+            match o {
+                2 => img.fliph(),
+                3 => img.rotate180(),
+                4 => img.flipv(),
+                5 => img.rotate90().fliph(),
+                6 => img.rotate90(),
+                7 => img.rotate270().fliph(),
+                8 => img.rotate270(),
+                _ => img,
+            }
+        }
+
+        /// The fields we know how to name in an EXIF note, keyed by TIFF tag.
+        fn tag_name(tag: u16) -> Option<&'static str> {
+            Some(match tag {
+                0x010e => "ImageDescription",
+                0x010f => "Make",
+                0x0110 => "Model",
+                0x0112 => "Orientation",
+                0x011a => "XResolution",
+                0x011b => "YResolution",
+                0x0128 => "ResolutionUnit",
+                0x0131 => "Software",
+                0x0132 => "DateTime",
+                0x013b => "Artist",
+                0x8298 => "Copyright",
+                0x829a => "ExposureTime",
+                0x829d => "FNumber",
+                0x8822 => "ExposureProgram",
+                0x8827 => "ISOSpeedRatings",
+                0x9000 => "ExifVersion",
+                0x9003 => "DateTimeOriginal",
+                0x9004 => "DateTimeDigitized",
+                0x9201 => "ShutterSpeedValue",
+                0x9202 => "ApertureValue",
+                0x9204 => "ExposureBiasValue",
+                0x9207 => "MeteringMode",
+                0x9208 => "LightSource",
+                0x9209 => "Flash",
+                0x920a => "FocalLength",
+                0x9286 => "UserComment",
+                0xa001 => "ColorSpace",
+                0xa002 => "PixelXDimension",
+                0xa003 => "PixelYDimension",
+                0xa405 => "FocalLengthIn35mmFilm",
+                0xa434 => "LensModel",
+                _ => return None,
+            })
+        }
+
+        struct Tiff<'a> {
+            d: &'a [u8],
+            little: bool,
+        }
+
+        impl Tiff<'_> {
+            fn u16(&self, at: usize) -> Option<u16> {
+                let b: [u8; 2] = self.d.get(at..at.checked_add(2)?)?.try_into().ok()?;
+                Some(if self.little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+            }
+            fn u32(&self, at: usize) -> Option<u32> {
+                let b: [u8; 4] = self.d.get(at..at.checked_add(4)?)?.try_into().ok()?;
+                Some(if self.little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+            }
+            fn entry(&self, ifd: usize, index: usize) -> Option<usize> {
+                let n = self.u16(ifd)? as usize;
+                (index < n).then(|| ifd + 2 + index * 12)
+            }
+            fn value_bytes(&self, e: usize, kind: u16, count: usize) -> Option<&[u8]> {
+                let size: usize = match kind {
+                    1 | 2 | 6 | 7 => 1,
+                    3 | 8 => 2,
+                    4 | 9 | 11 | 13 => 4,
+                    5 | 10 | 12 => 8,
+                    _ => return None,
+                };
+                let len = size.checked_mul(count)?;
+                if len <= 4 {
+                    self.d.get(e + 8..e + 8 + len)
+                } else {
+                    let at = self.u32(e + 8)? as usize;
+                    self.d.get(at..at.checked_add(len)?)
+                }
+            }
+            fn value(&self, e: usize, kind: u16, count: usize) -> Option<String> {
+                let b = self.value_bytes(e, kind, count)?;
+                let first = |n: usize| b.get(..n);
+                match kind {
+                    2 => {
+                        let s = String::from_utf8_lossy(b).trim_matches(|c: char| c == '\0' || c.is_whitespace()).to_string();
+                        (!s.is_empty()).then_some(s)
+                    }
+                    3 => {
+                        let b = first(2)?;
+                        let v = if self.little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) };
+                        Some(v.to_string())
+                    }
+                    4 | 13 => {
+                        let b = first(4)?;
+                        let v = if self.little { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) };
+                        Some(v.to_string())
+                    }
+                    5 | 10 => {
+                        let b = first(8)?;
+                        let (n, d) = if kind == 5 {
+                            let n = if self.little { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { u32::from_be_bytes([b[0], b[1], b[2], b[3]]) };
+                            let d = if self.little { u32::from_le_bytes([b[4], b[5], b[6], b[7]]) } else { u32::from_be_bytes([b[4], b[5], b[6], b[7]]) };
+                            (n as i64, d as i64)
+                        } else {
+                            let n = if self.little { i32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { i32::from_be_bytes([b[0], b[1], b[2], b[3]]) };
+                            let d = if self.little { i32::from_le_bytes([b[4], b[5], b[6], b[7]]) } else { i32::from_be_bytes([b[4], b[5], b[6], b[7]]) };
+                            (n as i64, d as i64)
+                        };
+                        if d == 0 {
+                            None
+                        } else if d == 1 {
+                            Some(n.to_string())
+                        } else {
+                            Some(format!("{}", n as f64 / d as f64))
+                        }
+                    }
+                    7 => {
+                        let s = String::from_utf8_lossy(b).trim_matches('\0').to_string();
+                        (!s.is_empty()).then_some(s)
+                    }
+                    1 => Some(first(1)?[0].to_string()),
+                    6 => Some((first(1)?[0] as i8).to_string()),
+                    8 => {
+                        let b = first(2)?;
+                        let v = if self.little { i16::from_le_bytes([b[0], b[1]]) } else { i16::from_be_bytes([b[0], b[1]]) };
+                        Some(v.to_string())
+                    }
+                    9 => {
+                        let b = first(4)?;
+                        let v = if self.little { i32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { i32::from_be_bytes([b[0], b[1], b[2], b[3]]) };
+                        Some(v.to_string())
+                    }
+                    11 => {
+                        let b = first(4)?;
+                        let v = if self.little { f32::from_le_bytes([b[0], b[1], b[2], b[3]]) } else { f32::from_be_bytes([b[0], b[1], b[2], b[3]]) };
+                        Some(format!("{v}"))
+                    }
+                    12 => {
+                        let b = first(8)?;
+                        let v = if self.little { f64::from_le_bytes(b.try_into().ok()?) } else { f64::from_be_bytes(b.try_into().ok()?) };
+                        Some(format!("{v}"))
+                    }
+                    _ => None,
+                }
+            }
+            fn field(&self, ifd: usize, tag: u16) -> Option<(usize, u16, usize)> {
+                let n = self.u16(ifd)? as usize;
+                for i in 0..n {
+                    let e = ifd + 2 + i * 12;
+                    if self.u16(e)? == tag {
+                        return Some((e, self.u16(e + 2)?, self.u32(e + 4)? as usize));
+                    }
+                }
+                None
+            }
+        }
+
+        fn exif_fields(raw: &[u8], default_orientation: u8) -> (u8, Vec<(String, String)>) {
+            let raw = raw.strip_prefix(b"Exif\0\0").unwrap_or(raw);
+            let little = match raw.get(..4) {
+                Some(b"II*\0") => true,
+                Some(b"MM\0*") => false,
+                _ => return (default_orientation, Vec::new()),
+            };
+            let t = Tiff { d: raw, little };
+            let Some(ifd0) = t.u32(4).map(|v| v as usize) else { return (default_orientation, Vec::new()) };
+            let mut orientation = default_orientation;
+            let mut fields = Vec::new();
+            let read_ifd = |ifd: usize, fields: &mut Vec<(String, String)>, orientation: &mut u8| {
+                let Some(n) = t.u16(ifd).map(|v| v as usize) else { return };
+                for i in 0..n.min(256) {
+                    let Some(e) = t.entry(ifd, i) else { break };
+                    let Some(tag) = t.u16(e) else { continue };
+                    let Some(kind) = t.u16(e + 2) else { continue };
+                    let Some(count) = t.u32(e + 4).map(|v| v as usize) else { continue };
+                    if tag == 0x8769 {
+                        continue;
+                    }
+                    let Some(name) = tag_name(tag) else { continue };
+                    if name == "UserComment" {
+                        continue;
+                    }
+                    let Some(value) = t.value(e, kind, count) else { continue };
+                    if tag == 0x0112 {
+                        if let Ok(v) = value.parse::<u16>() {
+                            *orientation = v.clamp(1, 8) as u8;
+                        }
+                    }
+                    if !value.is_empty() && value.len() < 200 && !fields.iter().any(|(k, _)| k == name) {
+                        fields.push((name.to_string(), value));
+                    }
+                }
+            };
+            read_ifd(ifd0, &mut fields, &mut orientation);
+            if let Some((e, _, _)) = t.field(ifd0, 0x8769)
+                && let Some(exif_ifd) = t.u32(e + 8)
+            {
+                read_ifd(exif_ifd as usize, &mut fields, &mut orientation);
+            }
+            (orientation, fields)
+        }
+
+        const MAX_FRAMES: usize = 4096;
+        const MAX_FRAME_BYTES: usize = 768 << 20;
+
+        fn decode_limits() -> image::Limits {
+            image::Limits::default()
+        }
+
+        fn frames_of<'a>(frames: image::Frames<'a>, max_side: u32) -> anyhow::Result<Vec<(Bgra, u32)>> {
+            let mut out = Vec::new();
+            let mut kept = 0usize;
+            for f in frames {
+                let f = f?;
+                let (n, d) = f.delay().numer_denom_ms();
+                let ms = if d == 0 { 100 } else { (n / d).max(20) };
+                let frame = to_bgra(shrink(f.into_buffer(), max_side));
+                kept = kept.saturating_add(frame.data.len());
+                out.push((frame, ms));
+                if out.len() >= MAX_FRAMES || kept >= MAX_FRAME_BYTES {
+                    break;
+                }
+            }
+            Ok(out)
+        }
+
+        fn animated(bytes: &[u8], format: image::ImageFormat, max_side: u32) -> Option<Vec<(Bgra, u32)>> {
+            use image::codecs::{gif::GifDecoder, png::PngDecoder, webp::WebPDecoder};
+            let frames = match format {
+                image::ImageFormat::Gif => {
+                    let mut d = GifDecoder::new(Cursor::new(bytes)).ok()?;
+                    d.set_limits(decode_limits()).ok()?;
+                    frames_of(d.into_frames(), max_side).ok()?
+                }
+                image::ImageFormat::Png => {
+                    let d = PngDecoder::with_limits(Cursor::new(bytes), decode_limits()).ok()?;
+                    if !d.is_apng().ok()? {
+                        return None;
+                    }
+                    frames_of(d.apng().ok()?.into_frames(), max_side).ok()?
+                }
+                image::ImageFormat::WebP => {
+                    let mut d = WebPDecoder::new(Cursor::new(bytes)).ok()?;
+                    if !d.has_animation() {
+                        return None;
+                    }
+                    d.set_limits(decode_limits()).ok()?;
+                    frames_of(d.into_frames(), max_side).ok()?
+                }
+                _ => return None,
+            };
+            (frames.len() > 1).then_some(frames)
+        }
+
+        fn with_image_crate(bytes: &[u8], max_side: u32) -> anyhow::Result<Decoded> {
+            with_image_crate_oriented(bytes, max_side, 1, shrink)
+        }
+
+        fn with_image_crate_oriented(
+            bytes: &[u8],
+            max_side: u32,
+            default_orientation: u8,
+            resize: fn(RgbaImage, u32) -> RgbaImage,
         ) -> anyhow::Result<Decoded> {
-            anyhow::bail!("RAW decode not implemented on Linux yet")
+            with_image_crate_frames(bytes, max_side, default_orientation, resize, true)
         }
-        pub fn same_raw_aspect(_a: (u32, u32), _b: (u32, u32)) -> bool { true }
+
+        fn with_image_crate_frames(
+            bytes: &[u8],
+            max_side: u32,
+            default_orientation: u8,
+            resize: fn(RgbaImage, u32) -> RgbaImage,
+            animate: bool,
+        ) -> anyhow::Result<Decoded> {
+            let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
+            reader.limits(decode_limits());
+            let format = reader.format().ok_or_else(|| anyhow!("unknown format"))?;
+            if animate && let Some(frames) = animated(bytes, format, max_side) {
+                let (width, height) = (frames[0].0.width, frames[0].0.height);
+                return Ok(Decoded { source: DecodedSource::Image, frames, orientation: 1, exif: Vec::new(), width, height });
+            }
+            let mut dec = reader.into_decoder()?;
+            let (orientation, exif) = dec.exif_metadata().ok().flatten().map(|r| exif_fields(&r, default_orientation)).unwrap_or((default_orientation, Vec::new()));
+            let img = orient(DynamicImage::from_decoder(dec)?, orientation);
+            let (width, height) = (img.width(), img.height());
+            Ok(Decoded { source: DecodedSource::Image, frames: vec![(to_bgra(resize(img.into_rgba8(), max_side)), 0)], orientation, exif, width, height })
+        }
+
+        fn read_at(file: &mut std::fs::File, offset: u64, bytes: &mut [u8]) -> std::io::Result<()> {
+            file.seek(SeekFrom::Start(offset))?;
+            file.read_exact(bytes)
+        }
+
+        fn tiff_previews(file: &mut std::fs::File, header: &[u8; 16]) -> Option<(Vec<(u32, u32)>, Option<u8>)> {
+            let little = match &header[..4] {
+                b"II\x2a\0" | b"II\x55\0" => true,
+                b"MM\0\x2a" => false,
+                _ => return None,
+            };
+            let word = |b: &[u8]| if little { u16::from_le_bytes([b[0], b[1]]) } else { u16::from_be_bytes([b[0], b[1]]) };
+            let long = |b: &[u8]| {
+                let bytes = [b[0], b[1], b[2], b[3]];
+                if little { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) }
+            };
+            let mut directories = vec![long(&header[4..])];
+            let mut previews = Vec::new();
+            let mut orientation = None;
+            for index in 0..16 {
+                let Some(&offset) = directories.get(index) else { break };
+                if offset == 0 || directories[..index].contains(&offset) {
+                    continue;
+                }
+                let mut count = [0; 2];
+                if read_at(file, u64::from(offset), &mut count).is_err() {
+                    continue;
+                }
+                let count = usize::from(word(&count));
+                if count > 1024 {
+                    continue;
+                }
+                let mut entries = vec![0; count * 12 + 4];
+                if read_at(file, u64::from(offset) + 2, &mut entries).is_err() {
+                    continue;
+                }
+                let (mut jpeg, mut jpeg_len, mut strip, mut strip_len) = (0, 0, 0, 0);
+                let (mut compression, mut photometric) = (0, 0);
+                for entry in entries[..count * 12].chunks_exact(12) {
+                    let tag = word(entry);
+                    let kind = word(&entry[2..]);
+                    let len = long(&entry[4..]);
+                    let data = &entry[8..];
+                    if tag == 330 && matches!(kind, 4 | 13) && (2..=16).contains(&len) {
+                        let mut offsets = vec![0; len as usize * 4];
+                        if read_at(file, u64::from(long(data)), &mut offsets).is_ok() {
+                            directories.extend(offsets.chunks_exact(4).map(long));
+                        }
+                    } else if len == 1 {
+                        let value = match kind {
+                            3 => u32::from(word(data)),
+                            4 | 13 => long(data),
+                            _ => continue,
+                        };
+                        match tag {
+                            259 => compression = value,
+                            262 => photometric = value,
+                            273 => strip = value,
+                            274 if index == 0 && (1..=8).contains(&value) => orientation = Some(value as u8),
+                            279 => strip_len = value,
+                            330 => directories.push(value),
+                            513 => jpeg = value,
+                            514 => jpeg_len = value,
+                            _ => {}
+                        }
+                    }
+                }
+                if jpeg != 0 && jpeg_len != 0 {
+                    previews.push((jpeg, jpeg_len));
+                }
+                if matches!(compression, 6 | 7) && matches!(photometric, 2 | 6) && strip != 0 && strip_len != 0 {
+                    previews.push((strip, strip_len));
+                }
+                let next = long(&entries[count * 12..]);
+                if next != 0 {
+                    directories.push(next);
+                }
+            }
+            Some((previews, orientation))
+        }
+
+        fn raw_ranges(path: &Path) -> Option<(std::fs::File, Vec<(u32, u32)>, Option<u8>)> {
+            let mut file = std::fs::File::open(path).ok()?;
+            let mut header = [0; 16];
+            file.read_exact(&mut header).ok()?;
+            let (ranges, orientation) = if &header == b"FUJIFILMCCD-RAW " {
+                let mut range = [0; 8];
+                read_at(&mut file, 84, &mut range).ok()?;
+                (vec![(u32::from_be_bytes(range[..4].try_into().ok()?), u32::from_be_bytes(range[4..].try_into().ok()?))], None)
+            } else {
+                tiff_previews(&mut file, &header)?
+            };
+            Some((file, ranges, orientation))
+        }
+
+        pub fn decode_raw_preview(path: &Path, max_side: u32) -> Option<Decoded> {
+            let (mut file, ranges, raw_orientation) = raw_ranges(path)?;
+            let file_len = file.metadata().ok()?.len();
+            let mut candidates = Vec::new();
+            for (offset, len) in ranges {
+                if !(4..=32 * 1024 * 1024).contains(&len) || u64::from(offset) + u64::from(len) > file_len {
+                    continue;
+                }
+                let mut head = vec![0; (len as usize).min(128 * 1024)];
+                if read_at(&mut file, u64::from(offset), &mut head).is_err() || !head.starts_with(&[0xff, 0xd8, 0xff]) {
+                    continue;
+                }
+                let reader = image::ImageReader::with_format(Cursor::new(head), image::ImageFormat::Jpeg);
+                if let Ok((w, h)) = reader.into_dimensions() {
+                    if w.max(h) >= 1024 && u64::from(w) * u64::from(h) <= 100_000_000 {
+                        candidates.push((u64::from(w) * u64::from(h), offset, len));
+                    }
+                }
+            }
+            candidates.sort_unstable();
+            candidates.dedup();
+            for (_, offset, len) in candidates {
+                let mut bytes = vec![0; len as usize];
+                if read_at(&mut file, u64::from(offset), &mut bytes).is_ok() {
+                    if let Ok(mut decoded) = with_image_crate_oriented(&bytes, max_side, raw_orientation.unwrap_or(1), shrink) {
+                        decoded.source = DecodedSource::EmbeddedJpeg;
+                        return Some(decoded);
+                    }
+                }
+            }
+            None
+        }
+
+        pub fn dimensions(path: &Path) -> Option<(u32, u32)> {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if crate::design::is_design_ext(&ext) {
+                if let Some(img) = crate::design::preview(path) {
+                    return Some((img.width(), img.height()));
+                }
+            }
+            if ext == "svg" || ext == "svgz" {
+                return svg_dimensions(path);
+            }
+            if is_raw(&ext) {
+                let (mut file, ranges, orientation) = raw_ranges(path)?;
+                let file_len = file.metadata().ok()?.len();
+                let mut best: Option<(u64, u32, u32)> = None;
+                for (offset, len) in ranges {
+                    if !(4..=32 * 1024 * 1024).contains(&len) || u64::from(offset) + u64::from(len) > file_len {
+                        continue;
+                    }
+                    let mut head = vec![0; (len as usize).min(128 * 1024)];
+                    if read_at(&mut file, u64::from(offset), &mut head).is_err() || !head.starts_with(&[0xff, 0xd8, 0xff]) {
+                        continue;
+                    }
+                    let reader = image::ImageReader::with_format(Cursor::new(head), image::ImageFormat::Jpeg);
+                    if let Ok((w, h)) = reader.into_dimensions() {
+                        let area = u64::from(w) * u64::from(h);
+                        if best.is_none_or(|(a, _, _)| area > a) {
+                            best = Some((area, w, h));
+                        }
+                    }
+                }
+                if let Some((_, w, h)) = best {
+                    let o = orientation.unwrap_or(1);
+                    return Some(if (5..=8).contains(&o) { (h, w) } else { (w, h) });
+                }
+                let d = decode_raw_preview(path, 1)?;
+                return Some((d.width, d.height));
+            }
+            let r = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
+            let mut d = r.into_decoder().ok()?;
+            let (w, h) = d.dimensions();
+            let o = d.exif_metadata().ok().flatten().map_or(1, |raw| exif_fields(&raw, 1).0);
+            Some(if (5..=8).contains(&o) { (h, w) } else { (w, h) })
+        }
+
+        fn svg_dimensions(path: &Path) -> Option<(u32, u32)> {
+            let bytes = std::fs::read(path).ok()?;
+            let text = String::from_utf8_lossy(&bytes[..bytes.len().min(8192)]);
+            let start = text.find("<svg")?;
+            let end = text[start..].find('>')? + start;
+            let tag = &text[start..end];
+            let attr = |name: &str| -> Option<f64> {
+                let at = tag.find(&format!("{name}="))? + name.len() + 1;
+                let rest = tag[at..].trim_start();
+                let quote = rest.chars().next()?;
+                if quote != '"' && quote != '\'' {
+                    return None;
+                }
+                let rest = &rest[1..];
+                let end = rest.find(quote)?;
+                let v = rest[..end].trim().trim_end_matches("px");
+                v.parse::<f64>().ok().filter(|v| *v > 0.0)
+            };
+            if let (Some(w), Some(h)) = (attr("width"), attr("height")) {
+                return Some((w.round() as u32, h.round() as u32));
+            }
+            if let Some(vb) = tag.find("viewBox=") {
+                let rest = tag[vb + 8..].trim_start();
+                let quote = rest.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let rest = &rest[1..];
+                    if let Some(end) = rest.find(quote) {
+                        let nums: Vec<f64> = rest[..end].split(|c: char| c.is_whitespace() || c == ',').filter_map(|s| s.parse().ok()).collect();
+                        if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+                            return Some((nums[2].round() as u32, nums[3].round() as u32));
+                        }
+                    }
+                }
+            }
+            None
+        }
+
+        fn raw_embedded_jpeg(bytes: &[u8], max_side: u32, raw_orientation: u8) -> anyhow::Result<Decoded> {
+            let mut candidates = Vec::new();
+            let mut i = 0;
+            while i + 3 < bytes.len() {
+                if bytes[i] == 0xFF && bytes[i + 1] == 0xD8 && bytes[i + 2] == 0xFF {
+                    let r = image::ImageReader::with_format(Cursor::new(&bytes[i..]), image::ImageFormat::Jpeg);
+                    if let Ok((w, h)) = r.into_dimensions() {
+                        candidates.push((std::cmp::Reverse(u64::from(w) * u64::from(h)), i));
+                    }
+                }
+                i += 1;
+            }
+            candidates.sort_unstable();
+            for (_, start) in candidates {
+                if let Ok(mut decoded) = with_image_crate_oriented(&bytes[start..], max_side, raw_orientation, shrink) {
+                    decoded.source = DecodedSource::EmbeddedJpeg;
+                    return Ok(decoded);
+                }
+            }
+            Err(anyhow!("no usable embedded JPEG"))
+        }
+
+        fn raw_container_orientation(path: &Path) -> Option<u8> {
+            let (_, _, orientation) = raw_ranges(path)?;
+            orientation
+        }
+
+        fn decode_full_with_orientation(
+            path: &Path,
+            max_side: u32,
+            raw_preview: Option<(u8, (u32, u32))>,
+            shell_fallback: Option<crate::thumbs::Kind>,
+        ) -> anyhow::Result<Decoded> {
+            let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+            if crate::design::is_design_ext(&ext) {
+                if let Some(img) = crate::design::preview(path) {
+                    let (width, height) = (img.width(), img.height());
+                    let frame = to_bgra(shrink(img, max_side));
+                    return Ok(Decoded { source: DecodedSource::Image, frames: vec![(frame, 0)], orientation: 1, exif: Vec::new(), width, height });
+                }
+            }
+            let raw = is_raw(&ext);
+            if raw {
+                let raw_orientation = raw_container_orientation(path).or(raw_preview.map(|(orientation, _)| orientation)).unwrap_or(1);
+                if let Ok(bytes) = std::fs::read(path)
+                    && let Ok(decoded) = raw_embedded_jpeg(&bytes, max_side, raw_orientation)
+                {
+                    return Ok(decoded);
+                }
+                if let Some(decoded) = decode_raw_preview(path, max_side) {
+                    return Ok(decoded);
+                }
+            }
+            let bytes = std::fs::read(path).with_context(|| path.display().to_string())?;
+            if !raw {
+                if let Ok(d) = with_image_crate(&bytes, max_side) {
+                    return Ok(d);
+                }
+            }
+            if ext == "psd" || ext == "psb" || ext == "pdd" {
+                if let Some(bgra) = crate::psd_thumb::thumbnail(path, max_side) {
+                    let (width, height) = (bgra.width, bgra.height);
+                    return Ok(Decoded { source: DecodedSource::Image, frames: vec![(bgra, 0)], orientation: 1, exif: Vec::new(), width, height });
+                }
+            }
+            let Some(kind) = shell_fallback else {
+                return Err(anyhow!("no decodable detail image"));
+            };
+            let t = crate::thumbs::get_image(path, max_side.min(1024), kind)?;
+            let (width, height) = (t.width, t.height);
+            let source = if matches!(kind, crate::thumbs::Kind::ThumbnailOnly) { DecodedSource::ShellThumbnail } else { DecodedSource::ShellImage };
+            Ok(Decoded { source, frames: vec![(t, 0)], orientation: 1, exif: Vec::new(), width, height })
+        }
+
+        pub fn decode_full(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            decode_full_with_orientation(path, max_side, None, Some(crate::thumbs::Kind::Thumbnail))
+        }
+
+        pub fn decode_picture(path: &Path, max_side: u32) -> anyhow::Result<Decoded> {
+            decode_full_with_orientation(path, max_side, None, Some(crate::thumbs::Kind::ThumbnailOnly))
+        }
+
+        pub fn decode_raw_detail(
+            path: &Path,
+            max_side: u32,
+            preview_orientation: u8,
+            preview_size: (u32, u32),
+        ) -> anyhow::Result<Decoded> {
+            decode_full_with_orientation(path, max_side, Some((preview_orientation, preview_size)), None)
+        }
+
+        pub fn same_raw_aspect((w, h): (u32, u32), (nw, nh): (u32, u32)) -> bool {
+            let a = u64::from(nw) * u64::from(h);
+            let b = u64::from(w) * u64::from(nh);
+            a != 0 && b != 0 && a.abs_diff(b) <= a.max(b) / 100
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            /// A crafted EXIF entry with a count of 0 has no value bytes; it must be skipped, not panic.
+            #[test]
+            fn zero_count_exif_values_are_ignored() {
+                for kind in [1u16, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13] {
+                    let mut tiff = Vec::new();
+                    tiff.extend_from_slice(b"II\x2a\0");
+                    tiff.extend_from_slice(&8u32.to_le_bytes()); // IFD0 offset
+                    tiff.extend_from_slice(&1u16.to_le_bytes()); // one entry
+                    tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
+                    tiff.extend_from_slice(&kind.to_le_bytes());
+                    tiff.extend_from_slice(&0u32.to_le_bytes()); // count = 0
+                    tiff.extend_from_slice(&[0; 4]);
+                    tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD
+                    let (orientation, fields) = exif_fields(&tiff, 1);
+                    assert_eq!(orientation, 1, "kind {kind}");
+                    assert!(fields.is_empty(), "kind {kind}");
+                }
+            }
+        }
     }
 
     pub mod pdf {
@@ -3905,9 +4544,34 @@ pub mod pane_picture {
     use std::path::Path;
     use crate::thumbs::Bgra;
 
-    pub fn handles(_path: &Path) -> bool { false }
-    pub fn decode(_path: &Path, _max_side: u32) -> anyhow::Result<Bgra> {
-        anyhow::bail!("not implemented on Linux yet")
+    /// Extensions the `image` crate decodes with its own codecs; every other file goes through
+    /// the shell/thumbnailer path instead.
+    pub fn handles(path: &Path) -> bool {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "png" | "bmp" | "dib" | "gif" | "tif" | "tiff" | "webp")
+    }
+
+    /// The picture at `size` pixels on its long side (turned upright by its EXIF orientation),
+    /// straight-alpha BGRA. Never enlarges. Blocking: call on a worker thread.
+    pub fn decode(path: &Path, size: u32) -> anyhow::Result<Bgra> {
+        let img = crate::thumbnails::open_oriented(path)?;
+        let (w, h) = img.dimensions();
+        anyhow::ensure!(w > 0 && h > 0, "empty picture");
+        let fitted = crate::thumbnails::fit(img, size);
+        Ok(crate::thumbnails::to_bgra(&fitted))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn fitting_keeps_proportions_and_never_enlarges() {
+            assert_eq!(crate::thumbnails::fit(image::RgbaImage::new(1920, 1080), 384).dimensions(), (384, 216));
+            assert_eq!(crate::thumbnails::fit(image::RgbaImage::new(1080, 1920), 384).dimensions(), (216, 384));
+            assert_eq!(crate::thumbnails::fit(image::RgbaImage::new(100, 50), 384).dimensions(), (100, 50));
+            assert_eq!(crate::thumbnails::fit(image::RgbaImage::new(8000, 1), 384).dimensions(), (384, 1));
+        }
     }
 }
 
@@ -3944,11 +4608,375 @@ pub mod portable {
 pub mod props;
 
 pub mod psd_thumb {
+    use std::fs::File;
+    use std::io::{BufReader, Read, Seek, SeekFrom};
     use std::path::Path;
+
+    use image::RgbaImage;
+
     use crate::thumbs::Bgra;
 
-    pub fn handles(_path: &Path) -> bool { false }
-    pub fn thumbnail(_path: &Path, _size: u32) -> Option<Bgra> { None }
+    /// Most bytes of the image resources section read (they hold the thumbnail; a few hundred KB in practice, more with
+    /// big ICC profiles or paths).
+    const RESOURCES_MAX: u64 = 64 << 20;
+    /// Largest width × height accepted (PSB allows 300 000 × 300 000).
+    const PIXELS_MAX: u64 = 300_000 * 300_000;
+    /// Largest width and height each (the PSB format's own limit).
+    const SIDE_MAX: u32 = 300_000;
+    /// Most channels a file may have (Photoshop's own limit).
+    const CHANNELS_MAX: u16 = 56;
+
+    pub fn handles(path: &Path) -> bool {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        matches!(ext.as_str(), "psd" | "psb" | "pdd")
+    }
+
+    /// The file's picture, its long side at most `size` (never enlarged); `None` when it has none that can be read.
+    pub fn thumbnail(path: &Path, size: u32) -> Option<Bgra> {
+        let file = File::open(path).ok()?;
+        let img = read(file, size.max(16))?;
+        Some(crate::thumbnails::to_bgra(&crate::thumbnails::fit(img, size.max(16))))
+    }
+
+    struct Header {
+        psb: bool,
+        channels: u16,
+        height: u32,
+        width: u32,
+        depth: u16,
+        mode: u16,
+    }
+
+    fn be16(b: &[u8]) -> u16 {
+        u16::from_be_bytes([b[0], b[1]])
+    }
+
+    fn be32(b: &[u8]) -> u32 {
+        u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+    }
+
+    fn read_u32(r: &mut impl Read) -> Option<u32> {
+        let mut b = [0u8; 4];
+        r.read_exact(&mut b).ok()?;
+        Some(u32::from_be_bytes(b))
+    }
+
+    fn read_u64(r: &mut impl Read) -> Option<u64> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b).ok()?;
+        Some(u64::from_be_bytes(b))
+    }
+
+    fn read(file: File, size: u32) -> Option<RgbaImage> {
+        let mut r = BufReader::with_capacity(64 << 10, file);
+        let mut h = [0u8; 26];
+        r.read_exact(&mut h).ok()?;
+        if &h[0..4] != b"8BPS" {
+            return None;
+        }
+        let version = be16(&h[4..6]);
+        if version != 1 && version != 2 {
+            return None;
+        }
+        let hd = Header {
+            psb: version == 2,
+            channels: be16(&h[12..14]),
+            height: be32(&h[14..18]),
+            width: be32(&h[18..22]),
+            depth: be16(&h[22..24]),
+            mode: be16(&h[24..26]),
+        };
+        if hd.width == 0 || hd.height == 0 || hd.width > SIDE_MAX || hd.height > SIDE_MAX || hd.channels > CHANNELS_MAX || hd.width as u64 * hd.height as u64 > PIXELS_MAX {
+            return None;
+        }
+        // colour mode data
+        let len = read_u32(&mut r)? as i64;
+        r.seek_relative(len).ok()?;
+        // image resources
+        let len = read_u32(&mut r)? as u64;
+        let res = if len <= RESOURCES_MAX {
+            let mut v = vec![0u8; len as usize];
+            r.read_exact(&mut v).ok()?;
+            Some(v)
+        } else {
+            r.seek_relative(len as i64).ok()?;
+            None
+        };
+        let res = res.as_deref().map(resources).unwrap_or_default();
+        // layer and mask information
+        let len = if hd.psb { read_u64(&mut r)? } else { read_u32(&mut r)? as u64 };
+        r.seek_relative(i64::try_from(len).ok()?).ok()?;
+        if res.merged != Some(false) {
+            let start = r.stream_position().ok()?;
+            if let Some(img) = merged(r.get_mut(), start, &hd, size) {
+                return Some(img);
+            }
+        }
+        res.thumbnail
+    }
+
+    #[derive(Default)]
+    struct Resources {
+        /// Resource 1057's hasRealMergedData; `None` when the file has no version info.
+        merged: Option<bool>,
+        thumbnail: Option<RgbaImage>,
+    }
+
+    fn resources(mut b: &[u8]) -> Resources {
+        let mut out = Resources::default();
+        while b.len() >= 12 && &b[0..4] == b"8BIM" {
+            let id = be16(&b[4..6]);
+            // Pascal string name, padded to an even length (length byte included)
+            let name_len = b[6] as usize;
+            let mut at = 6 + ((name_len + 2) & !1);
+            if b.len() < at + 4 {
+                break;
+            }
+            let size = be32(&b[at..at + 4]) as usize;
+            at += 4;
+            let Some(data) = b.get(at..at + size) else { break };
+            match id {
+                1057 if data.len() >= 5 => out.merged = Some(data[4] != 0),
+                1036 | 1033 => {
+                    if let Some(img) = thumbnail_resource(data, id == 1033) {
+                        out.thumbnail = Some(img);
+                    }
+                }
+                _ => {}
+            }
+            let next = at + ((size + 1) & !1);
+            b = b.get(next..).unwrap_or(&[]);
+        }
+        out
+    }
+
+    /// Resource 1036 (1033: the same in Photoshop 4, its JPEG in BGR order): a 28-byte header, then a JFIF JPEG.
+    fn thumbnail_resource(d: &[u8], bgr: bool) -> Option<RgbaImage> {
+        if d.len() < 28 || be32(&d[0..4]) != 1 {
+            return None;
+        }
+        let mut img = image::load_from_memory_with_format(&d[28..], image::ImageFormat::Jpeg).ok()?.to_rgba8();
+        if bgr {
+            for px in img.pixels_mut() {
+                px.0.swap(0, 2);
+            }
+        }
+        Some(img)
+    }
+
+    /// The merged image, sampled down to about twice `size` (then resized smoothly to `size` by the caller).
+    fn merged(f: &mut File, start: u64, hd: &Header, size: u32) -> Option<RgbaImage> {
+        let bytes = match hd.depth {
+            8 => 1usize,
+            16 => 2,
+            _ => return None,
+        };
+        let planes: usize = match (hd.mode, hd.channels) {
+            (1, c) if c >= 1 => 1, // grayscale
+            (3, c) if c >= 3 => 3, // RGB
+            (4, c) if c >= 4 => 4, // CMYK
+            _ => return None,
+        };
+        let (w, h) = (hd.width as usize, hd.height as usize);
+        let step = (w.max(h) / (size as usize * 2)).max(1);
+        let (ow, oh) = (w.div_ceil(step), h.div_ceil(step));
+        let row_bytes = w * bytes;
+
+        f.seek(SeekFrom::Start(start)).ok()?;
+        let mut c = [0u8; 2];
+        f.read_exact(&mut c).ok()?;
+        let compression = be16(&c);
+        let data_at = start + 2;
+        let channels = hd.channels as usize;
+        // (nothing read below can be longer than what is left of the file)
+        let left = f.metadata().ok()?.len().saturating_sub(data_at);
+        // where each (plane, row) starts and how long it is
+        let rows: Box<dyn Fn(usize, usize) -> (u64, usize)> = match compression {
+            0 => Box::new(move |p, y| (data_at + ((p * h + y) * row_bytes) as u64, row_bytes)),
+            1 => {
+                let entry = if hd.psb { 4 } else { 2 };
+                let count = channels.checked_mul(h)?;
+                let table_len = count.checked_mul(entry)?;
+                if table_len as u64 > left {
+                    return None;
+                }
+                let mut table = vec![0u8; table_len];
+                let mut br = BufReader::with_capacity(256 << 10, &mut *f);
+                br.read_exact(&mut table).ok()?;
+                let lens: Vec<u32> = table.chunks_exact(entry).map(|e| if entry == 4 { be32(e) } else { be16(e) as u32 }).collect();
+                let mut offsets = Vec::with_capacity(planes * h);
+                let mut at = data_at + table.len() as u64;
+                for &l in lens.iter().take(planes * h) {
+                    offsets.push(at);
+                    at += l as u64;
+                }
+                Box::new(move |p, y| (offsets[p * h + y], lens[p * h + y] as usize))
+            }
+            _ => return None,
+        };
+
+        let mut out = vec![0u8; ow * oh * planes];
+        let mut packed = Vec::new();
+        let mut row = vec![0u8; row_bytes];
+        for p in 0..planes {
+            for oy in 0..oh {
+                let y = oy * step;
+                let (at, len) = rows(p, y);
+                f.seek(SeekFrom::Start(at)).ok()?;
+                if compression == 0 {
+                    f.read_exact(&mut row).ok()?;
+                } else {
+                    if len as u64 > left {
+                        return None;
+                    }
+                    packed.resize(len, 0);
+                    f.read_exact(&mut packed).ok()?;
+                    unpack_bits(&packed, &mut row)?;
+                }
+                for ox in 0..ow {
+                    // high byte of a 16-bit sample (big-endian)
+                    out[(oy * ow + ox) * planes + p] = row[ox * step * bytes];
+                }
+            }
+        }
+
+        let mut img = RgbaImage::new(ow as u32, oh as u32);
+        for (px, s) in img.pixels_mut().zip(out.chunks_exact(planes)) {
+            px.0 = match planes {
+                1 => [s[0], s[0], s[0], 255],
+                3 => [s[0], s[1], s[2], 255],
+                // CMYK is stored inverted (255 = no ink): naive conversion without a profile
+                _ => {
+                    let k = s[3] as u32;
+                    [(s[0] as u32 * k / 255) as u8, (s[1] as u32 * k / 255) as u8, (s[2] as u32 * k / 255) as u8, 255]
+                }
+            };
+        }
+        Some(img)
+    }
+
+    /// PackBits: a header byte n, then n+1 literal bytes (n ≥ 0) or one byte repeated 1−n times (n < 0; −128 is a no-op).
+    fn unpack_bits(src: &[u8], dst: &mut [u8]) -> Option<()> {
+        let (mut i, mut o) = (0usize, 0usize);
+        while o < dst.len() && i < src.len() {
+            let n = src[i] as i8;
+            i += 1;
+            if n >= 0 {
+                let n = n as usize + 1;
+                let s = src.get(i..i + n)?;
+                let room = (dst.len() - o).min(n);
+                dst[o..o + room].copy_from_slice(&s[..room]);
+                i += n;
+                o += room;
+            } else if n != -128 {
+                let n = (1 - n as isize) as usize;
+                let v = *src.get(i)?;
+                i += 1;
+                let room = (dst.len() - o).min(n);
+                dst[o..o + room].fill(v);
+                o += room;
+            }
+        }
+        (o == dst.len()).then_some(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn packbits() {
+            // Apple's example: FE AA 02 80 00 2A FD AA 03 80 00 2A 22 F7 AA
+            let src = [0xFE, 0xAA, 0x02, 0x80, 0x00, 0x2A, 0xFD, 0xAA, 0x03, 0x80, 0x00, 0x2A, 0x22, 0xF7, 0xAA];
+            let want = [0xAA, 0xAA, 0xAA, 0x80, 0x00, 0x2A, 0xAA, 0xAA, 0xAA, 0xAA, 0x80, 0x00, 0x2A, 0x22, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA, 0xAA];
+            let mut dst = [0u8; 24];
+            assert!(unpack_bits(&src, &mut dst).is_some());
+            assert_eq!(dst, want);
+        }
+
+        /// A 3 × 2 RGB PSD, RLE, rows written as literals.
+        fn tiny_psd(merged_flag: Option<bool>) -> Vec<u8> {
+            let mut v = Vec::new();
+            v.extend_from_slice(b"8BPS");
+            v.extend_from_slice(&1u16.to_be_bytes());
+            v.extend_from_slice(&[0; 6]);
+            v.extend_from_slice(&3u16.to_be_bytes()); // channels
+            v.extend_from_slice(&2u32.to_be_bytes()); // height
+            v.extend_from_slice(&3u32.to_be_bytes()); // width
+            v.extend_from_slice(&8u16.to_be_bytes());
+            v.extend_from_slice(&3u16.to_be_bytes()); // RGB
+            v.extend_from_slice(&0u32.to_be_bytes()); // colour mode data
+            let mut res = Vec::new();
+            if let Some(m) = merged_flag {
+                res.extend_from_slice(b"8BIM");
+                res.extend_from_slice(&1057u16.to_be_bytes());
+                res.extend_from_slice(&[0, 0]); // empty name, padded
+                res.extend_from_slice(&6u32.to_be_bytes());
+                res.extend_from_slice(&[0, 0, 0, 1, m as u8, 0]);
+            }
+            v.extend_from_slice(&(res.len() as u32).to_be_bytes());
+            v.extend_from_slice(&res);
+            v.extend_from_slice(&0u32.to_be_bytes()); // layers
+            v.extend_from_slice(&1u16.to_be_bytes()); // RLE
+            let planes: [[[u8; 3]; 2]; 3] = [[[255, 0, 0], [10, 20, 30]], [[0, 255, 0], [40, 50, 60]], [[0, 0, 255], [70, 80, 90]]];
+            for _ in 0..6 {
+                v.extend_from_slice(&4u16.to_be_bytes());
+            }
+            for p in planes {
+                for row in p {
+                    v.push(2);
+                    v.extend_from_slice(&row);
+                }
+            }
+            v
+        }
+
+        fn decode(bytes: &[u8]) -> Option<RgbaImage> {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("rf-psd-test-{}-{n}", std::process::id()));
+            std::fs::write(&dir, bytes).unwrap();
+            let r = read(File::open(&dir).unwrap(), 512);
+            let _ = std::fs::remove_file(&dir);
+            r
+        }
+
+        #[test]
+        fn a_header_asking_for_huge_buffers_is_refused() {
+            for (channels, height, width) in [(65_535u16, 1_000_000u32, 1u32), (56, 300_000, 300_000), (3, 1, 4_000_000_000)] {
+                let mut v = Vec::new();
+                v.extend_from_slice(b"8BPS");
+                v.extend_from_slice(&2u16.to_be_bytes());
+                v.extend_from_slice(&[0; 6]);
+                v.extend_from_slice(&channels.to_be_bytes());
+                v.extend_from_slice(&height.to_be_bytes());
+                v.extend_from_slice(&width.to_be_bytes());
+                v.extend_from_slice(&8u16.to_be_bytes());
+                v.extend_from_slice(&3u16.to_be_bytes());
+                v.extend_from_slice(&[0; 4]); // colour mode data
+                v.extend_from_slice(&[0; 4]); // image resources
+                v.extend_from_slice(&[0; 8]); // layers (PSB: 8 bytes)
+                v.extend_from_slice(&1u16.to_be_bytes()); // RLE
+                v.extend_from_slice(&[0; 16]);
+                assert!(decode(&v).is_none());
+            }
+        }
+
+        #[test]
+        fn merged_rle_rgb() {
+            let img = decode(&tiny_psd(Some(true))).unwrap();
+            assert_eq!(img.dimensions(), (3, 2));
+            assert_eq!(img.get_pixel(0, 0).0, [255, 0, 0, 255]);
+            assert_eq!(img.get_pixel(1, 0).0, [0, 255, 0, 255]);
+            assert_eq!(img.get_pixel(2, 1).0, [30, 60, 90, 255]);
+        }
+
+        #[test]
+        fn no_real_merged_data_and_no_thumbnail() {
+            assert!(decode(&tiny_psd(Some(false))).is_none());
+            assert!(decode(&tiny_psd(None)).is_some());
+        }
+    }
 }
 
 pub mod recycle {
