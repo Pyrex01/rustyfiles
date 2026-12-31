@@ -1,6 +1,8 @@
 import AppKit
 import Quartz
 import QuickLookThumbnailing
+import ImageIO
+import UniformTypeIdentifiers
 
 /// The grid view's Tiles style, sized as on Windows at its default size (folder_view.rs
 /// `GRID_SIZES[2]`): tiles 124 wide in rows 150 high with 4 between them, the picture asked
@@ -86,6 +88,110 @@ final class ThumbnailCache {
         }
     }
 
+    /// A folder's preview (issue 3249): a collage of its picturable children's thumbnails,
+    /// kept under the folder's own `key` like a file's thumbnail, so `cached(_:)` and the
+    /// tile's late-arrival guard work for it unchanged. Quick Look returns nothing for a
+    /// folder path, so the collage is composed here, off the main thread. A folder with no
+    /// picturable direct children lands in `failed` (no retry loop), as a file Quick Look
+    /// can't picture does; a child added or removed bumps the folder's `modifiedMs`, hence
+    /// its key, so it is asked again then. A child picture replaced in place does not bump
+    /// the folder's time: the old collage stays until something forgets it (issue 1976's
+    /// file case has no such gap, because the file's own time changes).
+    func requestFolderPreview(_ path: String, key: String, scale: CGFloat, done: @escaping (NSImage) -> Void) {
+        if let image = cached(key) { return done(image) }
+        guard !failed.contains(key) else { return }
+        if pending[key] != nil {
+            pending[key]?.append(done)
+            return
+        }
+        pending[key] = [done]
+        let side = TileMetrics.visual
+        Task.detached(priority: .utility) {
+            let cg = ThumbnailCache.folderCollage(path, side: side, scale: scale)
+            Task { @MainActor in
+                let waiting = ThumbnailCache.shared.pending.removeValue(forKey: key) ?? []
+                guard let cg else {
+                    ThumbnailCache.shared.failed.insert(key)
+                    return
+                }
+                let image = NSImage(cgImage: cg, size: NSSize(width: side, height: side))
+                ThumbnailCache.shared.images.setObject(image, forKey: key as NSString, cost: cg.bytesPerRow * cg.height)
+                ThumbnailCache.shared.keys.insert(key)
+                waiting.forEach { $0(image) }
+            }
+        }
+    }
+
+    /// Up to four direct children, by name, their thumbnails in one square: the listing is
+    /// cut short after this many entries so a huge folder cannot stall it (issue 3249).
+    nonisolated static func folderCollage(_ path: String, side: CGFloat, scale: CGFloat, onlineOnly: (String) -> Bool = FileListController.isOnlineOnly) -> CGImage? {
+        // (scan cap, pictures taken) — bounds the work a folder tile can cause
+        let scanCap = 64, take = 4
+        guard let children = try? FileManager.default.contentsOfDirectory(atPath: path) else { return nil }
+        var images: [CGImage] = []
+        for name in children.sorted().prefix(scanCap) {
+            guard images.count < take else { break }
+            let child = (path as NSString).appendingPathComponent(name)
+            // only plain files: a subfolder (or a package, which is a directory) is not pictured.
+            // lstat instead of attributesOfItem, which also lists xattrs (issue 7622); not stat: a link to an online-only
+            // file would pass both checks, and opening it downloads the file.
+            var st = stat()
+            guard lstat(child, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { continue }
+            // A dataless file is never opened for a collage: ImageIO or a thumbnail decode would
+            // make a provider that materializes on read download the whole file (issue 7622).
+            guard !onlineOnly(child) else { continue }
+            guard let type = UTType(filenameExtension: (name as NSString).pathExtension),
+                  type.conforms(to: .image) || type.conforms(to: .movie) else { continue }
+            if let cg = childThumbnail(child, side: side, scale: scale) { images.append(cg) }
+        }
+        guard !images.isEmpty else { return nil }
+        let px = Int((side * scale).rounded())
+        guard px > 0,
+              let ctx = CGContext(data: nil, width: px, height: px, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        ctx.setFillColor(CGColor(gray: 0.92, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: px, height: px))
+        let cols = images.count == 1 ? 1 : 2
+        let rows = (images.count + cols - 1) / cols
+        let cellW = px / cols, cellH = px / rows
+        for (i, cg) in images.enumerated() {
+            // first child top-left: CG draws from the bottom, so row 0 is the top band
+            let cell = CGRect(x: (i % cols) * cellW, y: px - (i / cols + 1) * cellH, width: cellW, height: cellH)
+            let cover = max(CGFloat(cellW) / CGFloat(cg.width), CGFloat(cellH) / CGFloat(cg.height))
+            let drawn = CGRect(x: cell.midX - CGFloat(cg.width) * cover / 2, y: cell.midY - CGFloat(cg.height) * cover / 2,
+                               width: CGFloat(cg.width) * cover, height: CGFloat(cg.height) * cover)
+            ctx.saveGState()
+            ctx.clip(to: cell)
+            ctx.draw(cg, in: drawn)
+            ctx.restoreGState()
+        }
+        return ctx.makeImage()
+    }
+
+    /// One child's thumbnail: ImageIO for a still picture (no generator startup), Quick Look
+    /// for what ImageIO cannot read (a video) — waited for here, on a background thread (issue 3249).
+    nonisolated static func childThumbnail(_ path: String, side: CGFloat, scale: CGFloat, onlineOnly: (String) -> Bool = FileListController.isOnlineOnly) -> CGImage? {
+        guard !onlineOnly(path) else { return nil } // issue 7622: opening a dataless child downloads it
+        let maxPx = Int((side * scale).rounded())
+        if let source = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) {
+            let options = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+                           kCGImageSourceCreateThumbnailWithTransform: true,
+                           kCGImageSourceThumbnailMaxPixelSize: maxPx] as CFDictionary
+            if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options) { return cg }
+        }
+        let done = DispatchSemaphore(value: 0)
+        var result: CGImage?
+        let request = QLThumbnailGenerator.Request(fileAt: URL(fileURLWithPath: path),
+                                                   size: CGSize(width: side, height: side), scale: scale, representationTypes: .thumbnail)
+        QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
+            result = rep?.cgImage
+            done.signal()
+        }
+        _ = done.wait(timeout: .now() + 10)
+        return result
+    }
+
     /// Forgets every thumbnail (Advanced › Cache › Clear).
     func clear() {
         images.removeAllObjects()
@@ -97,10 +203,12 @@ final class ThumbnailCache {
     /// folder is not listed again, which on a slow share held up the window (issue 1693).
     func forget(under dir: String) {
         let prefix = dir.hasSuffix("/") ? dir : dir + "/"
-        let gone = keys.filter { $0.hasPrefix(prefix) }
+        // a folder's own preview is kept under its path itself, not under `dir + "/"` (issue 3249)
+        let own = dir + "\u{0}"
+        let gone = keys.filter { $0.hasPrefix(prefix) || $0.hasPrefix(own) }
         for path in gone { images.removeObject(forKey: path as NSString) }
         keys.subtract(gone)
-        failed = failed.filter { !$0.hasPrefix(prefix) }
+        failed = failed.filter { !$0.hasPrefix(prefix) && !$0.hasPrefix(own) }
     }
 }
 
@@ -127,6 +235,9 @@ final class TileView: HoverView, NSViewToolTipOwner {
         }
     }
     var isSelected = false { didSet { needsDisplay = true } }
+    /// Tiles: a selected tile shows its full name, wrapped over the tiles below like Finder,
+    /// instead of the two-line "…" clamp (issue 2586). The tile frames do not move.
+    var showsFullName = false { didSet { needsLayout = true } }
     /// Appearance › Alternating row colors, in List: whether the tile stands on a shaded line.
     /// Asked when the tile draws, since the line a tile is on changes with the layout.
     var onStripedLine: (() -> Bool)?
@@ -142,6 +253,9 @@ final class TileView: HoverView, NSViewToolTipOwner {
         picture.imageScaling = .scaleProportionallyUpOrDown
         picture.wantsLayer = true
         picture.layer?.masksToBounds = true
+        // an image view takes dragged pictures and files itself, so a drop on it never reached
+        // the folder under it (issue 3800); once taken off, a new picture does not put them back
+        picture.unregisterDraggedTypes()
         label.font = Metrics.textXs
         label.alignment = .center
         // two lines at most (Settings › Name lines in the grid), the last ending in "…"
@@ -159,6 +273,7 @@ final class TileView: HoverView, NSViewToolTipOwner {
             .withSymbolConfiguration(.init(paletteColors: [.white, NSColor.black.withAlphaComponent(0.55)]))
         badge.imageScaling = .scaleProportionallyUpOrDown
         badge.isHidden = true
+        badge.unregisterDraggedTypes()
         addSubview(badge)
     }
 
@@ -217,9 +332,32 @@ final class TileView: HoverView, NSViewToolTipOwner {
         let boxX = (bounds.width - box) / 2
         picture.frame = NSRect(x: boxX + 2, y: 4 + 2, width: TileMetrics.visual, height: TileMetrics.visual)
         let b = max(16, min(28, TileMetrics.visual / 4))
-        badge.frame = NSRect(x: picture.frame.minX + 4, y: picture.frame.maxY - b - 4, width: b, height: b)
+        // keep bottom-left free for the symlink arrow badge (issue 5449)
+        badge.frame = NSRect(x: picture.frame.maxX - b - 4, y: picture.frame.maxY - b - 4, width: b, height: b)
         let under: CGFloat = TileMetrics.compact ? 1 : 4
-        label.frame = NSRect(x: 4, y: 4 + box + under, width: bounds.width - 8, height: bounds.height - (4 + box + under) - 4)
+        let lw = bounds.width - 8
+        if showsFullName && style == .tiles {
+            // selected: no clamp, the label grows to its full height over the tiles below (issue 2586)
+            label.maximumNumberOfLines = 0
+            let fit = label.sizeThatFits(NSSize(width: lw, height: .greatestFiniteMagnitude)).height
+            label.frame = NSRect(x: 4, y: 4 + box + under, width: lw, height: fit)
+        } else {
+            label.maximumNumberOfLines = TileMetrics.nameLines
+            label.frame = NSRect(x: 4, y: 4 + box + under, width: lw, height: bounds.height - (4 + box + under) - 4)
+        }
+    }
+
+    /// Whether `p` (in the label) is on the name's text, not on the empty part beside or under it.
+    func nameTextContains(_ p: NSPoint) -> Bool {
+        let text = label.cell?.cellSize(forBounds: label.bounds) ?? .zero
+        let x = label.alignment == .center ? (label.bounds.width - text.width) / 2 : 0
+        return NSRect(x: x, y: 0, width: text.width, height: text.height).contains(p)
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .cell }
+    override func accessibilityLabel() -> String? {
+        facts.isHidden || facts.stringValue.isEmpty ? label.stringValue : "\(label.stringValue), \(facts.stringValue)"
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -261,15 +399,78 @@ final class TileItem: NSCollectionViewItem {
         super.prepareForReuse()
         tile.hoverPoint = nil
         tile.hovered = false
+        tile.showsFullName = false
     }
 
-    override var isSelected: Bool { didSet { tile.isSelected = isSelected } }
+    override var isSelected: Bool {
+        didSet {
+            tile.isSelected = isSelected
+            tile.showsFullName = isSelected
+            // the grown label paints over the tiles below, so the cell draws above them
+            if isSelected { view.superview?.addSubview(view, positioned: .above, relativeTo: nil) }
+        }
+    }
 }
 
 /// The grid itself, with the same keys as the list.
 @MainActor
 final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
     weak var list: FileListController?
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        // Extend alternating row stripes below the last item line in List view (issue 3600).
+        guard AppSettings.alternatingRows && AppSettings.extendAlternatingRows,
+              let list, list.viewMode == .list, list.displayedFolder != nil,
+              let layout = collectionViewLayout else { return }
+        let rowH = ViewMode.list.cellSize.height
+        let pitch = rowH + TileMetrics.gap
+        let sections = numberOfSections
+        var existingCount = 0
+        var startY = TileMetrics.padY
+        if list.listByColumns {
+            let count = sections > 0 ? numberOfItems(inSection: 0) : 0
+            if count > 0, let first = layout.layoutAttributesForItem(at: IndexPath(item: 0, section: 0))?.frame {
+                // Only inspect items still positioned in column 0 during live resize (issue 3600).
+                var maxMinY = first.minY
+                for i in 1..<min(count, max(list.listRowsPerColumn, 1)) {
+                    if let f = layout.layoutAttributesForItem(at: IndexPath(item: i, section: 0))?.frame,
+                       abs(f.minX - first.minX) < 1 {
+                        maxMinY = max(maxMinY, f.minY)
+                    }
+                }
+                existingCount = Int(((maxMinY - first.minY) / pitch).rounded()) + 1
+                startY = first.minY + CGFloat(existingCount) * pitch
+            }
+        } else if let lastSection = (0..<sections).reversed().first(where: { numberOfItems(inSection: $0) > 0 }) {
+            let count = numberOfItems(inSection: lastSection)
+            if let first = layout.layoutAttributesForItem(at: IndexPath(item: 0, section: lastSection))?.frame,
+               let last = layout.layoutAttributesForItem(at: IndexPath(item: count - 1, section: lastSection))?.frame {
+                existingCount = Int((abs(last.minY - first.minY) / pitch).rounded()) + 1
+                startY = first.minY + CGFloat(existingCount) * pitch
+            }
+        }
+        let visible = enclosingScrollView?.contentView.bounds ?? bounds
+        let x = TileMetrics.padX
+        let width = max(max(bounds.maxX, visible.maxX) - 2 * TileMetrics.padX, 0)
+        let maxY = max(dirtyRect.maxY, visible.maxY)
+        let p = Palette.of(self)
+        for r in FileTableView.extraStripeRects(existingCount: existingCount, startY: startY, rowHeight: rowH, step: pitch, maxY: maxY, x: x, width: width)
+            where r.intersects(dirtyRect) {
+            Draw.roundedRect(r.insetBy(dx: 0.5, dy: 0.5), radius: Metrics.radius, fill: p.stripe)
+        }
+    }
+
+    // a drag that went elsewhere, or was given up, no longer opens the folder it last rested on
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        super.draggingExited(sender)
+        list?.cancelSpringLoad()
+    }
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        // (seen on macOS 27; where NSCollectionView does not have it, calling it would end the app)
+        if NSCollectionView.instancesRespond(to: #selector(NSDraggingDestination.draggingEnded(_:))) { super.draggingEnded(sender) }
+        list?.cancelSpringLoad()
+    }
 
     override func magnify(with event: NSEvent) { list?.pinched(event) }
     override func otherMouseUp(with event: NSEvent) {
@@ -337,9 +538,31 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
         super.keyDown(with: event)
     }
 
+    /// Whether a click on the item at `at` is one on the name of the only item selected: a moment later it
+    /// starts the rename, as in Details (FileTableView.mouseDown), unless that click opens the item.
+    private func startsRename(_ event: NSEvent, at: IndexPath) -> Bool {
+        guard AppSettings.slowClickRename, event.clickCount == 1, let list, !list.opensOnSingleClick(row: list.gridRow(at)), selectionIndexPaths == [at],
+              event.modifierFlags.intersection([.command, .shift, .control, .option]).isEmpty,
+              window?.isKeyWindow == true, window?.firstResponder === self, let tile = (item(at: at) as? TileItem)?.tile
+        else { return false }
+        return tile.nameTextContains(tile.label.convert(event.locationInWindow, from: nil))
+    }
+
+    private var renameClick: (item: IndexPath, from: NSPoint)?
+
+    /// (the grid is done with a click when the button is let go, not in mouseDown as the table is)
+    override func mouseUp(with event: NSEvent) {
+        super.mouseUp(with: event)
+        guard let click = renameClick, let list, selectionIndexPaths == [click.item],
+              hypot(event.locationInWindow.x - click.from.x, event.locationInWindow.y - click.from.y) < 4 else { return }
+        list.scheduleClickRename(row: list.gridRow(click.item))
+    }
+
     override func mouseDown(with event: NSEvent) {
         let point = convert(event.locationInWindow, from: nil)
         let downItem = indexPathForItem(at: point)
+        list?.cancelClickRename()
+        renameClick = downItem.flatMap { startsRename(event, at: $0) ? ($0, event.locationInWindow) : nil }
         if event.clickCount == 1, isSelectable, allowsMultipleSelection,
            downItem == nil,
            !event.modifierFlags.contains(.control) {
@@ -362,11 +585,15 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
             }
             return
         }
+        // Ctrl+double-click on a folder: a new tab, as a middle click does (issue 3256);
+        // a file falls through to the normal double-click open below.
+        if event.clickCount >= 2, event.modifierFlags.contains(.control), let at = downItem, let list,
+           list.middleClicked(row: list.gridRow(at)) { return }
         super.mouseDown(with: event)
         if event.clickCount == 2 {
             if indexPathForItem(at: convert(event.locationInWindow, from: nil)) != nil {
                 list?.openSelected()
-            } else {
+            } else if !event.modifierFlags.contains(.control) {
                 // Files › Double-click empty space to go up (issue 439)
                 list?.emptySpaceDoubleClicked()
             }
@@ -389,6 +616,11 @@ final class TileCollectionView: NSCollectionView, NSServicesMenuRequestor {
 
     /// Right button on a tile: a drag with it asks Move / Copy / Alias on the drop (RightDrag).
     override func rightMouseDown(with event: NSEvent) {
+        // A Ctrl+double-click may arrive as a right click instead of a left one: on a folder
+        // it is the new-tab gesture, not the menu (issue 3256).
+        if event.clickCount >= 2, event.modifierFlags.contains(.control),
+           let at = indexPathForItem(at: convert(event.locationInWindow, from: nil)), let list,
+           list.middleClicked(row: list.gridRow(at)) { return }
         guard let at = indexPathForItem(at: convert(event.locationInWindow, from: nil)), let list, list.archiveIsNil else {
             return super.rightMouseDown(with: event)
         }

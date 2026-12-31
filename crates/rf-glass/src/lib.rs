@@ -180,12 +180,19 @@ pub struct GlassOptions {
     pub shape: Option<[f32; 4]>,
     /// A soft shadow outside the shape, drawn in the same pass (`None`: none, and no cost). Only meaningful with a `shape`.
     pub shadow: Option<Shadow>,
+    /// Two concave-shouldered "ears" hanging from the top corners of the shape, as a notch island's silhouette has: `[size, top]`,
+    /// both DEVICE px. `size` is the ear's width and height; `top` is the y of the visible top edge the ears hang from, from the
+    /// client area's top (the shape itself may reach higher, e.g. a notch's square-top trick extends it upward). Each ear is a
+    /// `size` square outside its side of the shape's top, minus a quarter disk bite centred on the square's bottom outer corner —
+    /// the same curve a window region's ear cut makes. `None` (or a size under ~1 device px): no ears. Only meaningful with a
+    /// `shape` whose top is square.
+    pub notch_ear: Option<[f32; 2]>,
 }
 
 impl GlassOptions {
     /// An ordinary window: exactly what `attach(hwnd, dark)` does.
     pub const fn window(dark: bool) -> GlassOptions {
-        GlassOptions { dark, radius_px: None, cut_corners: false, shape: None, shadow: None }
+        GlassOptions { dark, radius_px: None, cut_corners: false, shape: None, shadow: None, notch_ear: None }
     }
 
     /// The same options with a radius that cannot hurt: not a number is "what the system does", a negative one is a square corner. A
@@ -198,7 +205,10 @@ impl GlassOptions {
         };
         let shape = self.shape.map(|s| if s.iter().all(|v| v.is_finite()) { [s[0], s[1], s[2].max(0.0), s[3].max(0.0)] } else { [0.0; 4] });
         let shadow = self.shadow.and_then(Shadow::sanitized);
-        GlassOptions { radius_px, shape, shadow, ..self }
+        let notch_ear = self.notch_ear.and_then(|e| {
+            if e[0].is_finite() && e[1].is_finite() && e[0] > 1.0 { Some([e[0], e[1]]) } else { None }
+        });
+        GlassOptions { radius_px, shape, shadow, notch_ear, ..self }
     }
 
     /// Whether going from `self` to `new` changes only what the engine can draw again from the backdrop it already has (the shape, the
@@ -362,6 +372,10 @@ pub(crate) enum Cmd {
     /// The process-wide look changed (`set_look`): every window draws again.
     LookChanged,
     Shown { hwnd: isize },
+    /// One window's glass comes on the screen in the same frame as another one's leaves it ([`take_over`]).
+    TakeOver { from: isize, to: isize },
+    /// A window with glass is about to open: the graphics device is made ready ([`warm`]).
+    Warm,
     /// A window's glass may (or may not) freeze while the window is not in front, see [`set_freezable`].
     Freezable { hwnd: isize, on: bool },
     /// Something that decides what a window is owed changed (the setting [`set_freeze_when_behind`], the foreground window, the pointer
@@ -389,6 +403,8 @@ impl Cmd {
             Cmd::SetLens { .. } => "set_lens",
             Cmd::LookChanged => "look",
             Cmd::Shown { .. } => "shown",
+            Cmd::TakeOver { .. } => "take_over",
+            Cmd::Warm => "warm",
             Cmd::Freezable { .. } => "freezable",
             Cmd::CareChanged => "care",
             Cmd::ScanNow => "scan",
@@ -400,6 +416,43 @@ impl Cmd {
 
 /// What the callers see. The engine thread updates it through `set_state`, `fail` and `forget`.
 static STATES: LazyLock<Mutex<HashMap<isize, GlassState>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+/// Windows that are opening cloaked by their own app until their glass has drawn ([`set_opening`]).
+static OPENING: Mutex<BTreeSet<isize>> = Mutex::new(BTreeSet::new());
+
+/// Marks a window that its app keeps cloaked (`DWMWA_CLOAK`) while it opens, until its glass has drawn, or takes the mark off. The
+/// engine draws for no cloaked window, so such a window would never get its glass; with the mark its own cloak (and only that one:
+/// not another virtual desktop's or the shell's) counts as shown. WHY: a window that opened with the glass came up with its solid
+/// fill first and turned to glass about 50-70 ms later, which was seen as a black flash; cloaked meanwhile, it appears with the
+/// glass at once.
+pub fn set_opening(hwnd: isize, on: bool) {
+    let mut s = OPENING.lock().unwrap_or_else(|e| e.into_inner());
+    if on {
+        s.insert(hwnd);
+    } else {
+        s.remove(&hwnd);
+    }
+}
+
+/// Says that a window with glass is about to open: the engine makes its graphics device now, on its own thread, beside the making of the
+/// window, and not only when the window is attached. The device is most of what a first glass waits for (40 to 130 ms, measured
+/// 2026-12-29), and it goes away with the last glass window, so every window that opens alone needs a new one. When no window comes it
+/// is let go again a few seconds later. Costs nothing while some glass is on.
+pub fn warm() {
+    if !any_active() {
+        send(Cmd::Warm);
+    }
+}
+
+/// Whether a window whose `DWMWA_CLOAKED` is `value` is off the screen for another reason than waiting for its first glass
+/// ([`set_opening`]). For code that waits for a window to be seen: one that is opening with the glass uncloaks by itself, and only once
+/// the interface thread is free to do it.
+pub fn is_hidden_by_cloak(hwnd: isize, value: u32) -> bool {
+    engine::counts_as_cloaked(value, is_opening(hwnd))
+}
+
+pub(crate) fn is_opening(hwnd: isize) -> bool {
+    OPENING.lock().unwrap_or_else(|e| e.into_inner()).contains(&hwnd)
+}
 /// The mean brightness (0 to 1) of the backdrop under each window's glass, as of its last draw that looked at the backdrop. Written by
 /// the engine thread from the bytes the loop guard reads back anyway; read by the app through [`backdrop_luma`].
 static LUMAS: LazyLock<Mutex<HashMap<isize, f32>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -551,6 +604,18 @@ fn lift_extras_if_idle() {
 
 fn hwnd_of(h: isize) -> HWND {
     HWND(h as *mut _)
+}
+
+pub(crate) fn is_active(hwnd: isize) -> bool {
+    matches!(state(hwnd), GlassState::Starting | GlassState::Running)
+}
+
+pub(crate) fn reapply_affinity(hwnd: isize) -> windows::core::Result<()> {
+    let mut a = 0u32;
+    if unsafe { GetWindowDisplayAffinity(hwnd_of(hwnd), &mut a) }.is_ok() && a == WDA_EXCLUDEFROMCAPTURE.0 {
+        let _ = set_affinity(hwnd, false);
+    }
+    set_affinity(hwnd, true)
 }
 
 fn set_affinity(hwnd: isize, exclude: bool) -> windows::core::Result<()> {
@@ -745,6 +810,7 @@ pub fn detach(hwnd: isize) {
     lumas().remove(&hwnd);
     present_seqs().remove(&hwnd);
     crossproc::mark(hwnd, false);
+    held().remove(&hwnd);
     set_rim_cap(hwnd, None);
     forget_lenses(hwnd);
     // The engine lifts the window's capture exclusion itself, AFTER it has taken its target off the window: lifted earlier, one more
@@ -800,6 +866,30 @@ pub fn set_look(params: LookParams) {
     }
     // without a running engine nothing is drawn; the thread that starts later reads the value itself
     send_if_running(Cmd::LookChanged);
+}
+
+/// Windows whose glass is drawn but not put on the screen yet ([`hold`]).
+static HELD: Mutex<BTreeSet<isize>> = Mutex::new(BTreeSet::new());
+
+fn held() -> std::sync::MutexGuard<'static, BTreeSet<isize>> {
+    HELD.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+/// The glass this window gets next is drawn (its state becomes `Running`) and stays off the screen until [`take_over`]. Call it before
+/// [`attach_with`].
+pub fn hold(hwnd: isize) {
+    held().insert(hwnd);
+}
+
+pub(crate) fn is_held(hwnd: isize) -> bool {
+    held().contains(&hwnd)
+}
+
+/// The glass of `to` ([`hold`]) comes on the screen and the glass of `from` leaves it, in one frame of the compositor: two panels over
+/// each other never show both tints or none. `from` keeps its (unseen) glass until it is detached.
+pub fn take_over(from: isize, to: isize) {
+    held().remove(&to);
+    send_if_running(Cmd::TakeOver { from, to });
 }
 
 /// Ask for a fresh frame after showing a previously hidden glass window.

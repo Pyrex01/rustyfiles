@@ -75,6 +75,12 @@ impl Mapping {
         canvas_px * self.unit()
     }
 
+    /// The grid already counts physical pixels. Only a preview can shrink the picture. Round once so the
+    /// worker and the snapped image bounds agree even when a logical pixel is a fraction of the icon.
+    pub fn picture_px(&self, icon: u32) -> u32 {
+        (icon as f32 * self.shown).round().max(1.0) as u32
+    }
+
     /// (left, top, width, height) in logical pixels of a canvas rectangle.
     pub fn rect(&self, r: Rect) -> (f32, f32, f32, f32) {
         let (x, y) = self.to_window(r.left, r.top);
@@ -84,6 +90,14 @@ impl Mapping {
     /// The canvas as it is shown, in logical pixels: its width and height.
     pub fn shown_size(&self) -> (f32, f32) {
         (self.len(self.canvas.w as f32), self.len(self.canvas.h as f32))
+    }
+
+    /// The top of the note that floats over the desktop (a running copy, a refused change), in logical pixels: low, and above the room
+    /// the Dock keeps. It stood 96 from the bottom whatever the Dock's size, so a larger Dock covered it (Discord, 2026-12-30).
+    /// A Dock that keeps no room is not in `work`: the note stays high enough for one of the usual size.
+    pub fn note_top(&self, work: Option<Rect>) -> f32 {
+        let floor = self.shown_size().1 - 140.0;
+        work.map_or(floor, |w| floor.min(self.len(w.bottom as f32) - 44.0)).max(0.0)
     }
 
     /// The canvas rectangle the pixel falls in or touches, clamped to the canvas (for a drag that leaves it).
@@ -101,6 +115,29 @@ mod tests {
     use super::*;
 
     const FHD: Size = Size::new(1920, 1080);
+
+    #[test]
+    fn pictures_use_the_screen_pixels_of_the_tile() {
+        use rf_core::desktop::grid::{IconSize, metrics};
+        for (pct, expected) in [(100, [32, 48, 96]), (125, [40, 60, 120]), (150, [48, 72, 144])] {
+            let m = Mapping::full(FHD, pct as f32 / 100.0);
+            for (size, px) in IconSize::ALL.into_iter().zip(expected) {
+                assert_eq!(m.picture_px(metrics(size, pct).icon_px), px);
+            }
+        }
+        let preview = Mapping::new(FHD, (1000.0, 600.0), 1.5);
+        assert_eq!(preview.picture_px(72), 56); // 56.25 physical pixels
+        assert_eq!(Mapping::new(FHD, (1.0, 1.0), 1.0).picture_px(32), 1);
+    }
+
+    #[test]
+    fn the_note_stands_above_the_room_the_dock_keeps() {
+        let m = Mapping::full(FHD, 1.0);
+        assert_eq!(m.note_top(None), 940.0);
+        assert_eq!(m.note_top(Some(Rect::new(0, 0, 1920, 1080))), 940.0, "a Dock that keeps no room, or one at another edge");
+        assert_eq!(m.note_top(Some(Rect::new(0, 0, 1920, 900))), 856.0, "a large Dock at the bottom");
+        assert_eq!(Mapping::full(FHD, 1.5).note_top(Some(Rect::new(0, 0, 1920, 900))), 556.0, "the room is in pixels, the note is not");
+    }
 
     #[test]
     fn a_window_as_large_as_the_canvas_shows_it_whole_at_100_percent() {

@@ -48,9 +48,6 @@ contents:
   - src: ${STAGE}/usr/bin/rustyfiles
     dst: /usr/bin/rustyfiles
     file_info: { mode: 0755 }
-  - src: ${STAGE}/usr/bin/directlook
-    dst: /usr/bin/directlook
-    file_info: { mode: 0755 }
   - src: ${STAGE}/usr/share
     dst: /usr/share
     type: tree

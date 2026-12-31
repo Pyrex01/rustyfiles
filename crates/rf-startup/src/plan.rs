@@ -17,8 +17,9 @@
 //! no program in the command, the program is missing, a registry command that still holds a `%VARIABLE%` (a REG_SZ value: whether
 //! Explorer expands it is not documented, and a command cut at the wrong space would start another program than Windows does), a
 //! shortcut that asks to run as administrator (the shell never raises a UAC prompt), the program already runs (Run, policy and folder
-//! entries only; a RunOnce entry is a job, not a program that should stay up; a process of the same file name whose path cannot be read
-//! counts too), and a second entry with the same program and arguments as one that is already going to start.
+//! entries only; a RunOnce entry is a job, not a program that should stay up; a program given a link to open, as Steam is for a game,
+//! is started all the same; a process of the same file name whose path cannot be read counts too), and a second entry with the same
+//! program and arguments as one that is already going to start.
 //!
 //! RunOnce: by default the value is deleted BEFORE the command starts (a failure is not retried); with `!` it is deleted AFTER the
 //! command ran, which needs the launch to wait for the process. A value that is skipped is never deleted: we delete only what we
@@ -239,6 +240,16 @@ fn same_command_key(e: &StartupEntry) -> String {
     }
 }
 
+/// At sign-in only, once the shell has a wallpaper host, let the registered
+/// Wallpaper Engine player start before the ordinary settle and stagger waits.
+/// This changes ordering only: no synthetic entries or elevated CPU priority.
+pub fn shell_plan(entries: &[StartupEntry], mut opts: PlanOptions, wallpaper_ready: bool) -> Plan {
+    if wallpaper_ready {
+        opts.critical_programs.extend(["wallpaper32.exe".into(), "wallpaper64.exe".into()]);
+    }
+    build(entries, &opts)
+}
+
 /// Makes the plan for `entries` (the list in the order `collect` gave it).
 pub fn build(entries: &[StartupEntry], opts: &PlanOptions) -> Plan {
     let critical: Vec<usize> = (0..entries.len()).filter(|&i| is_critical(&entries[i], opts)).collect();
@@ -317,7 +328,7 @@ pub enum Names {
 }
 
 /// A text for a line of a log: control characters (a NUL, a line break in a value name) become `?`, so that one entry is one line.
-pub(crate) fn clean(s: &str) -> String {
+pub fn clean(s: &str) -> String {
     s.chars().map(|c| if c.is_control() { '?' } else { c }).collect()
 }
 
@@ -480,6 +491,22 @@ mod tests {
         assert_eq!(launched_sources(&list, &plan), vec![RunMachine, RunUser, StartupFolderUser]);
         let s = plan.summary();
         assert_eq!((s.launches, s.critical_launches, s.waits_ms), (3, 0, 3_000));
+    }
+
+    #[test]
+    fn wallpaper_priority_requires_a_host_and_respects_startup_policy() {
+        for player in [r"C:\Steam Apps\Wallpaper32.EXE", r"D:\wallpaper64.exe"] {
+            let mut list = vec![e(RunUser, 1, "other", r"C:\other.exe"), e(RunUser, 2, "player", player)];
+            let plan = |entries: &[StartupEntry]| shell_plan(entries, PlanOptions::default(), true);
+            assert_eq!(launches(&list, &shell_plan(&list, PlanOptions::default(), false)), vec![0, 1]);
+            assert_eq!(launches(&list, &plan(&list)), vec![1, 0]);
+            assert!(matches!(plan(&list).steps[0], Step::Launch { entry: 1, critical: true, recheck_running: true, .. }));
+            list[1].running = Running::Yes;
+            assert_eq!(launches(&list, &plan(&list)), vec![0]);
+            list[1].running = Running::No;
+            list[1].approval = Approval::Disabled { since: None };
+            assert_eq!(launches(&list, &plan(&list)), vec![0]);
+        }
     }
 
     #[test]

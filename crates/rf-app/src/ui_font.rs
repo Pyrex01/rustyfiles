@@ -12,7 +12,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use gpui_kit::App;
+use gpui::App;
 
 /// The family name the setting stores and the theme asks for.
 pub const INAL_SANS: &str = "Inal Sans";
@@ -35,6 +35,16 @@ pub fn register(cx: &App) {
     if let Err(e) = cx.text_system().add_fonts(fonts) {
         log::warn!("could not load the built-in font Inal Sans: {e:#}");
         REGISTERED.store(false, Ordering::Relaxed);
+    }
+}
+
+/// The same for text drawn off the window (`rf_win::text_mask`), which does not see GPUI's fonts. Only the face it draws with; not on
+/// the interface thread.
+#[cfg(windows)]
+pub fn for_gdi(family: &str) {
+    static ADDED: std::sync::Once = std::sync::Once::new();
+    if family.trim().eq_ignore_ascii_case(INAL_SANS) {
+        ADDED.call_once(|| rf_win::text_mask::add_fonts([FONTS[0], FONTS[2]]));
     }
 }
 

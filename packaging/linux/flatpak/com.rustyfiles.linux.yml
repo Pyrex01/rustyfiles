@@ -37,7 +37,6 @@ modules:
     buildsystem: simple
     build-commands:
       - install -Dm755 bin/rustyfiles /app/bin/rustyfiles
-      - install -Dm755 bin/directlook /app/bin/directlook
       - install -Dm644 share/applications/com.rustyfiles.linux.desktop /app/share/applications/com.rustyfiles.linux.desktop
       - install -Dm644 share/metainfo/com.rustyfiles.linux.metainfo.xml /app/share/metainfo/com.rustyfiles.linux.metainfo.xml
       - mkdir -p /app/share/icons /app/share/doc && cp -R share/icons/hicolor /app/share/icons/ && cp -R share/doc/rustyfiles /app/share/doc/

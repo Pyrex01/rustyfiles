@@ -8,13 +8,13 @@ Summary:        A file manager that never waits on the disk
 License:        MIT
 URL:            https://github.com/gelenmedya/rustyfiles
 Source0:        rustyfiles
-Source1:        directlook
-Source2:        rustyfiles.desktop
-Source3:        rustyfiles.png
-Source4:        rustyfiles.svg
-Source5:        copyright
+Source1:        rustyfiles.desktop
+Source2:        rustyfiles.png
+Source3:        rustyfiles.svg
+Source4:        copyright
 
 # Built for the host architecture (x86_64 or aarch64 on the release runners).
+ExclusiveArch:  x86_64 aarch64
 # Loaded at run time, so rpm does not find them by itself: the Vulkan loader and Wayland/EGL for drawing,
 # and a font (with none at all the window cannot start). File and font() names work on Fedora and openSUSE.
 Requires:       libvulkan.so.1()(64bit)
@@ -39,21 +39,19 @@ This package is the Linux port; Windows-only integrations are stubbed.
 rm -rf %{buildroot}
 install -d %{buildroot}%{_bindir}
 install -m 0755 %{SOURCE0} %{buildroot}%{_bindir}/rustyfiles
-install -m 0755 %{SOURCE1} %{buildroot}%{_bindir}/directlook
 install -d %{buildroot}%{_datadir}/applications
-install -m 0644 %{SOURCE2} %{buildroot}%{_datadir}/applications/com.rustyfiles.linux.desktop
+install -m 0644 %{SOURCE1} %{buildroot}%{_datadir}/applications/com.rustyfiles.linux.desktop
 install -d %{buildroot}%{_datadir}/icons/hicolor/256x256/apps
-install -m 0644 %{SOURCE3} %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/rustyfiles.png
-install -m 0644 %{SOURCE3} %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/com.rustyfiles.linux.png
+install -m 0644 %{SOURCE2} %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/rustyfiles.png
+install -m 0644 %{SOURCE2} %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/com.rustyfiles.linux.png
 install -d %{buildroot}%{_datadir}/icons/hicolor/scalable/apps
-install -m 0644 %{SOURCE4} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/rustyfiles.svg
-install -m 0644 %{SOURCE4} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/com.rustyfiles.linux.svg
+install -m 0644 %{SOURCE3} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/rustyfiles.svg
+install -m 0644 %{SOURCE3} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/com.rustyfiles.linux.svg
 install -d %{buildroot}%{_datadir}/doc/rustyfiles
-install -m 0644 %{SOURCE5} %{buildroot}%{_datadir}/doc/rustyfiles/copyright
+install -m 0644 %{SOURCE4} %{buildroot}%{_datadir}/doc/rustyfiles/copyright
 
 %files
 %{_bindir}/rustyfiles
-%{_bindir}/directlook
 %{_datadir}/applications/com.rustyfiles.linux.desktop
 %{_datadir}/icons/hicolor/256x256/apps/rustyfiles.png
 %{_datadir}/icons/hicolor/256x256/apps/com.rustyfiles.linux.png

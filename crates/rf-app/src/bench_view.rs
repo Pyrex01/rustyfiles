@@ -7,10 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::{Icon, IconName as L, tokens::icon};
+use gpui::*;
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use parking_lot::Mutex;
 use rf_win::bench::{App as BenchApp, AppKind, Machine, OpenResult};
 
@@ -90,18 +89,9 @@ fn mb(bytes: u64) -> String {
     format!("{} MB", (bytes as f64 / 1_048_576.0).round() as u64)
 }
 
-/// 2330750 → "2.330.750" (Turkish) / "2,330,750".
+/// 2330750 → "2.330.750" (Turkish) / "2,330,750" / "2 330 750" (French): the thousands mark of the sizes.
 pub(crate) fn count(n: u64) -> String {
-    let sep = if crate::i18n::t("1.000 dosya").starts_with("1.000") { '.' } else { ',' };
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push(sep);
-        }
-        out.push(c);
-    }
-    out
+    crate::preview::group(n)
 }
 
 fn times(slow: f64, fast: f64) -> String {
@@ -142,6 +132,7 @@ fn app_label(k: AppKind) -> &'static str {
         AppKind::ExplorerPlusPlus => "Explorer++",
         AppKind::DoubleCommander => "Double Commander",
         AppKind::Sigma => "Sigma",
+        AppKind::WinRust => "WinRust",
     }
 }
 
@@ -285,6 +276,7 @@ fn app_key(k: AppKind) -> &'static str {
         AppKind::ExplorerPlusPlus => "xp",
         AppKind::DoubleCommander => "dc",
         AppKind::Sigma => "sg",
+        AppKind::WinRust => "wr",
     }
 }
 
@@ -584,10 +576,15 @@ fn card_svg(r: &Results) -> String {
 <rect width="{w}" height="{h}" fill="url(#glow)"/>
 <rect width="{w}" height="{h}" fill="url(#glow2)"/>
 {}
+<text x="{:.0}" y="84" {BODY} font-size="19" fill="{DIM}">{}</text>
 <text x="{}" y="74" {BODY} font-size="21" fill="{DIM}" text-anchor="end">{}</text>
 <text x="{}" y="98" {BODY} font-size="15" fill="{FAINT}" text-anchor="end">{}</text>
 "##,
         crate::brand::wordmark_nested(m as f32, 46.0, 50.0, INK),
+        // (beside the wordmark: the row of rustyfiles says "in the background" where the other rows have their version, so a card
+        // never said which rustyfiles it was)
+        m + 50.0 * crate::brand::wordmark_aspect() as f64 + 14.0,
+        esc(&r.version),
         w - m,
         esc(&format!("{} · {}", t!("Bilgisayarımdaki hız testi"), card_date(r.when))),
         w - m,
@@ -807,7 +804,7 @@ fn button(id: impl Into<ElementId>, p: &Palette, icon: L, label: impl Into<Share
         .when(primary, |d| d.bg(p.accent).text_color(p.accent_text).hover(|s| s.opacity(0.9)))
         .when(!primary, |d| d.bg(p.hover).border_1().border_color(p.border).hover(|s| s.bg(p.pressed)))
         .active(|s| s.opacity(0.8))
-        .child(Icon::new(icon).size(px(14.)))
+        .child(Icon::new(icon).size(icon::SM))
         .child(label.into())
         .on_click(move |_, window, cx| run(window, cx))
         .into_any_element()
@@ -826,7 +823,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
     let machine = st.machine.as_ref().map(machine_line).unwrap_or_default();
     let mut chips = h_flex().gap_2().flex_wrap().child(chip(p, "bench-app-rf", "rustyfiles", true, true, |_| {}));
     let installed: Vec<AppKind> = st.detected.iter().map(|a| a.kind).collect();
-    for kind in [AppKind::Explorer, AppKind::Files, AppKind::FilePilot, AppKind::Arke, AppKind::ExplorerPlusPlus, AppKind::DoubleCommander, AppKind::Sigma] {
+    for kind in [AppKind::Explorer, AppKind::Files, AppKind::FilePilot, AppKind::Arke, AppKind::ExplorerPlusPlus, AppKind::DoubleCommander, AppKind::Sigma, AppKind::WinRust] {
         let here = installed.contains(&kind);
         let on = here && !st.off.contains(&kind);
         let label = if here { app_label(kind).to_string() } else { format!("{} · {}", app_label(kind), t!("kurulu değil")) };
@@ -903,7 +900,7 @@ pub fn page(p: &Palette, cx: &mut App) -> Vec<AnyElement> {
                 .border_1()
                 .border_color(p.border)
                 .bg(p.hover)
-                .child(Icon::new(L::Zap).size(px(16.)).text_color(p.accent))
+                .child(Icon::new(L::Zap).size(icon::MD).text_color(p.accent))
                 .child(div().flex_1().min_w_0().text_sm().text_color(p.text).child(t!(
                     "Arka planda çalışma sizde kapalı, bu yüzden rustyfiles'ınız klasörleri bu testteki \"rustyfiles, arka planda\" satırından yavaş açıyor. Açarsanız o hızda açar."
                 )))
@@ -967,7 +964,7 @@ fn chip(p: &Palette, id: impl Into<ElementId>, label: &str, on: bool, locked: bo
             toggle(cx);
             cx.refresh_windows();
         }))
-        .when(on, |d| d.child(Icon::new(L::Check).size(px(12.)).text_color(p.accent)))
+        .when(on, |d| d.child(Icon::new(L::Check).size(icon::XS).text_color(p.accent)))
         .child(label.to_string())
         .into_any_element()
 }
@@ -1142,6 +1139,10 @@ fn engines_card(p: &Palette, r: &Results) -> Option<AnyElement> {
     versus(t!("Kopyalama: 10.000 küçük dosya"), &e.copy_small, "Windows");
     versus(t!("Kopyalama: 1 GB'lık tek dosya"), &e.copy_big, "Windows");
     versus(t!("ZIP çıkarma: 10.000 dosya"), &e.unzip, "Windows");
+    // (the operations Arke's own table times too)
+    versus(t!("Geri Dönüşüm Kutusu: 10.000 dosyalık klasör"), &e.recycle, "Windows");
+    versus(t!("Kalıcı silme: 10.000 dosyalık klasör"), &e.delete, "Windows");
+    versus(t!("Aynı sürücüde taşıma: 10.000 dosya"), &e.move_files, "Windows");
     if let Some(s) = e.search_ms {
         let rate = e.search_entries as f64 / (s / 1000.0).max(0.001);
         let usage = cost((e.search_cpu_ms, e.search_mb), None);
@@ -1194,7 +1195,7 @@ fn star_card(p: &Palette, r: &Results) -> AnyElement {
             h_flex()
                 .gap_3()
                 .items_center()
-                .child(Icon::new(L::Star).size(px(20.)).text_color(p.accent))
+                .child(Icon::new(L::Star).size(icon::XL).text_color(p.accent))
                 .child(
                     v_flex()
                         .flex_1()
@@ -1212,9 +1213,9 @@ fn star_card(p: &Palette, r: &Results) -> AnyElement {
                 .flex_wrap()
                 .child(button("bench-star", p, L::Star, t!("Yıldız ver"), true, |_, cx| {
                     open_url(REPO.into());
-                    settings::update(cx, |s| s.star_asked = true);
+                    settings::update(cx, crate::suggest::star_answered);
                 }))
-                .child(button("bench-starred", p, L::Check, t!("Verdim"), false, |_, cx| settings::update(cx, |s| s.star_asked = true))),
+                .child(button("bench-starred", p, L::Check, t!("Verdim"), false, |_, cx| settings::update(cx, crate::suggest::star_answered))),
         )
         .into_any_element()
 }
@@ -1230,7 +1231,7 @@ fn share_card(p: &Palette, note_text: Option<String>) -> AnyElement {
             h_flex()
                 .gap_3()
                 .items_center()
-                .child(Icon::new(L::Share2).size(px(20.)).text_color(p.accent))
+                .child(Icon::new(L::Share2).size(icon::XL).text_color(p.accent))
                 .child(
                     v_flex()
                         .flex_1()
@@ -1330,6 +1331,8 @@ mod tests {
     fn card_renders() {
         for (name, r) in [("rf-bench-card.png", crate::bench::last_results().filter(|r| !r.open.is_empty())), ("rf-bench-card-sample.png", Some(sample()))] {
             let Some(r) = r else { continue };
+            // (whose numbers they are: a card without it could not be set beside an older one)
+            assert!(super::card_svg(&r).contains(&format!(">{}</text>", super::esc(&r.version))));
             let pic = rf_win::bench::render_card(&super::card_svg(&r), 1.0, crate::brand::FONTS).unwrap();
             assert_eq!((pic.width, pic.height), (1200, 675));
             std::fs::write(std::env::temp_dir().join(name), &pic.png).unwrap();
@@ -1377,7 +1380,7 @@ mod tests {
     #[test]
     fn counts_get_separators() {
         let c = super::count(2_330_750);
-        assert!(c == "2.330.750" || c == "2,330,750", "{c}");
+        assert!(["2.330.750", "2,330,750", "2\u{a0}330\u{a0}750"].contains(&c.as_str()), "{c}");
         assert_eq!(super::count(999), "999");
     }
 }

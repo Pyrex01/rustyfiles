@@ -1,5 +1,6 @@
-//! The life of the tray window, in an order that cannot be got wrong: start makes the window and THEN asks programs to add their
-//! icons; stop destroys the window FIRST and THEN broadcasts, so that the programs that answer the broadcast find Explorer's window
+//! The life of the tray window, in an order that cannot be got wrong: start makes the window, the caller installs the lifecycle
+//! where the window procedure can reach it, and only then does it ask programs to add their icons; stop destroys the window FIRST
+//! and THEN broadcasts, so that the programs that answer the broadcast find Explorer's window
 //! first and every one of them is back with Explorer. `Drop` is a stop. A stop that finds nothing to stop does nothing, not even the
 //! broadcast.
 //!
@@ -15,6 +16,50 @@ pub const TICK_MS: u32 = 250;
 pub const MIRROR_EVERY: u32 = 16;
 /// Sweep for dead owners every this many ticks (5 s).
 pub const SWEEP_EVERY: u32 = 20;
+/// Maximum `TICK_MS` polls to wait for Explorer's taskbar at sign-in in beside-Explorer mode (30 s, issue 4145).
+pub const EXPLORER_WAIT_MAX_POLLS: u32 = 120;
+
+/// Result of waiting for Explorer's tray window before creating ours in beside-Explorer mode (issue 4145).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExplorerWait {
+    /// Explorer's `Shell_TrayWnd` is present and ready.
+    Found(isize),
+    /// The host was stopped (or gave up) before Explorer's taskbar appeared; no window should be created.
+    Cancelled,
+    /// Explorer's taskbar did not appear within the wait limit; proceed without it (e.g. Explorer closed manually).
+    TimedOut,
+}
+
+/// Whether the host should wait for Explorer's `Shell_TrayWnd` before creating its own window (issue 4145).
+/// In full shell mode Explorer is not expected to start; beside Explorer we avoid creating a competing `Shell_TrayWnd` before
+/// Explorer has finished initializing its own taskbar at sign-in.
+pub fn should_wait_for_explorer(shell_mode: bool, explorer_tray: Option<isize>) -> bool {
+    !shell_mode && explorer_tray.is_none()
+}
+
+/// Polls up to `max_polls` times for Explorer's ready tray window, calling `on_poll` before each check (so the host heartbeat
+/// keeps moving) and `wait_cancel` between polls (returning `true` when stopped). Pure over closures so every outcome is tested.
+pub fn wait_for_explorer(
+    max_polls: u32,
+    mut probe: impl FnMut() -> Option<isize>,
+    mut on_poll: impl FnMut(),
+    mut wait_cancel: impl FnMut() -> bool,
+) -> ExplorerWait {
+    for _ in 0..max_polls {
+        on_poll();
+        if let Some(hwnd) = probe() {
+            return ExplorerWait::Found(hwnd);
+        }
+        if wait_cancel() {
+            return ExplorerWait::Cancelled;
+        }
+    }
+    on_poll();
+    match probe() {
+        Some(hwnd) => ExplorerWait::Found(hwnd),
+        None => ExplorerWait::TimedOut,
+    }
+}
 
 /// Whether a window property of Explorer's `Shell_TrayWnd` is copied onto ours. Programs (and Windows' own parts) that find the
 /// taskbar through the first `Shell_TrayWnd` read FACTS about it from these: the window of the taskbar buttons (`TaskbandHWND`, which
@@ -26,6 +71,14 @@ pub const SWEEP_EVERY: u32 = 20;
 /// copied: a missing fact is better than a wrong one.
 pub fn should_mirror_prop(name: &str) -> bool {
     matches!(name, "TaskbandHWND" | "TaskbarMonitor" | "TaskbarVisible" | "IsAutoHideEnabled" | "LastAutoHideBarStuckMonitor") || name.starts_with("TaskbarDPI_")
+}
+
+/// Whether a window of this class crashes its program when `TaskbarCreated` is sent to it. Windows' own broadcast never reaches a
+/// message-only window, so such a window can hold a fault that only our direct send brings out. Logitech's Logi Plugin Service does: it
+/// lets .NET free the callback of its `Loupedeck...MessageOnlyWindow_<number>` windows, and the next message ends the process with
+/// "Unknown Hard Error" each time the Dock stops or starts, as in an update (issue 8034). They hold no tray icon.
+pub fn announcement_crashes(class: &str) -> bool {
+    class.starts_with("Loupedeck") && class.contains("MessageOnlyWindow")
 }
 
 /// Of the properties we copied onto our window (`ours`, names with their NUL), those Explorer's window no longer has: they are removed
@@ -51,16 +104,20 @@ pub struct Lifecycle<W: TrayWindow, B: Broadcast> {
     window: W,
     broadcast: B,
     started: bool,
+    announced: bool,
     ticks: u32,
     broadcast_on_start: bool,
 }
 
 impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
     pub fn new(window: W, broadcast: B, broadcast_on_start: bool) -> Lifecycle<W, B> {
-        Lifecycle { window, broadcast, started: false, ticks: 0, broadcast_on_start }
+        Lifecycle { window, broadcast, started: false, announced: false, ticks: 0, broadcast_on_start }
     }
 
-    /// Makes the window, then (unless configured off) asks every program to add its icons again. If the window cannot be made
+    /// Makes and mirrors the window, without asking programs to add their icons again. That is [`Self::announcer`], called by the
+    /// owner once this lifecycle is installed where the window procedure can reach it: a program answering the announcement can
+    /// send its delete at once, Explorer raises its own window while handling it, and the procedure must be able to put ours back
+    /// in front before the program's next request, its add, goes to Explorer instead (issue 7848). If the window cannot be made
     /// nothing is broadcast.
     pub fn start(&mut self, explorer_tray: Option<isize>) -> Result<(), String> {
         if self.started {
@@ -68,11 +125,23 @@ impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
         }
         self.window.create()?;
         self.started = true;
+        self.announced = false;
         self.window.mirror(explorer_tray);
-        if self.broadcast_on_start {
-            self.broadcast.taskbar_created();
-        }
         Ok(())
+    }
+
+    /// The start announcement to send, once, unless it is configured off or the window was never made. It is handed out rather
+    /// than sent here so the owner can broadcast with no borrow of the lifecycle held: the answers arrive reentrantly in the
+    /// window procedure, which needs that borrow to keep our window first (issue 7848).
+    pub fn announcer(&mut self) -> Option<B>
+    where
+        B: Clone,
+    {
+        if !self.started || self.announced || !self.broadcast_on_start {
+            return None;
+        }
+        self.announced = true;
+        Some(self.broadcast.clone())
     }
 
     /// Destroys the window first, then broadcasts. Safe to call twice and when `start` failed: then nothing happens at all.
@@ -83,6 +152,7 @@ impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
             return;
         }
         self.started = false;
+        self.announced = false;
         self.window.destroy();
         self.broadcast.taskbar_created();
     }
@@ -97,6 +167,12 @@ impl<W: TrayWindow, B: Broadcast> Lifecycle<W, B> {
 
     pub fn window_mut(&mut self) -> &mut W {
         &mut self.window
+    }
+
+    /// Whether the next [`Self::tick`] will mirror Explorer's tray window. Lets callers skip probing Explorer's handle on the
+    /// `MIRROR_EVERY - 1` ticks that discard it.
+    pub fn next_tick_mirrors(&self) -> bool {
+        self.started && self.ticks.wrapping_add(1).is_multiple_of(MIRROR_EVERY)
     }
 
     /// One tick. `explorer_tray` is Explorer's tray window as the relay knows it.
@@ -156,6 +232,17 @@ mod tests {
     }
 
     #[test]
+    fn only_logitechs_message_only_windows_miss_the_announcement() {
+        // the class names on a PC with Logi Plugin Service 6.5.0
+        assert!(announcement_crashes("LoupedeckDeviceManagementNotificationsMessageOnlyWindow_925066778"));
+        assert!(announcement_crashes("LoupedeckNativeSystemEventsNotificationsMessageOnlyWindow_165453551"));
+        // NVIDIA's icon is on a message-only window and needs it (issue 768)
+        for class in ["NotificationIconWindowClass", "WindowsForms10.Window.8.app.0.29def35_r3_ad1", "OleMainThreadWndClass", ""] {
+            assert!(!announcement_crashes(class), "{class}");
+        }
+    }
+
+    #[test]
     fn only_facts_about_the_taskbar_are_copied() {
         // the property names Explorer's window has on the research machine
         let all = [
@@ -196,12 +283,18 @@ mod tests {
     }
 
     #[test]
-    fn start_makes_the_window_then_asks_for_the_icons() {
+    fn start_makes_the_window_and_announce_asks_for_the_icons() {
         let log = new_log();
         let (mut l, _w) = make(&log, true);
+        assert!(l.announcer().is_none(), "nothing to announce before the window exists");
         l.start(Some(5)).unwrap();
-        assert_eq!(*log.lock(), vec!["window created", "window mirrored Some(5)", "broadcast TaskbarCreated"]);
+        assert_eq!(*log.lock(), vec!["window created", "window mirrored Some(5)"], "start alone asks nobody");
         assert!(l.is_started());
+        // the owner installs the lifecycle first, then sends what this hands out, holding no borrow of it
+        let mut announcer = l.announcer().expect("the start announcement");
+        announcer.taskbar_created();
+        assert_eq!(*log.lock(), vec!["window created", "window mirrored Some(5)", "broadcast TaskbarCreated"]);
+        assert!(l.announcer().is_none(), "announced once");
     }
 
     #[test]
@@ -237,6 +330,7 @@ mod tests {
         w.fail_create();
         assert!(l.start(None).is_err());
         assert!(!l.is_started());
+        assert!(l.announcer().is_none());
         l.stop();
         drop(l);
         assert!(log.lock().is_empty(), "no window, no broadcast: {:?}", log.lock());
@@ -247,6 +341,7 @@ mod tests {
         let log = new_log();
         let (mut l, _w) = make(&log, false);
         l.start(None).unwrap();
+        assert!(l.announcer().is_none());
         assert!(!log.lock().iter().any(|e| e.starts_with("broadcast")));
         l.stop();
         assert!(log.lock().iter().any(|e| e.starts_with("broadcast")));
@@ -259,6 +354,9 @@ mod tests {
         l.start(None).unwrap();
         l.start(None).unwrap();
         assert_eq!(log.lock().iter().filter(|e| e.as_str() == "window created").count(), 1);
+        let mut announcer = l.announcer().expect("the start announcement");
+        announcer.taskbar_created();
+        assert!(l.announcer().is_none());
         assert_eq!(log.lock().iter().filter(|e| e.starts_with("broadcast")).count(), 1);
     }
 
@@ -315,6 +413,43 @@ mod tests {
     }
 
     #[test]
+    fn next_tick_mirrors_matches_tick_schedule_across_cycles_and_resets() {
+        let log = new_log();
+        let (mut l, _w) = make(&log, false);
+        assert!(!l.next_tick_mirrors(), "stopped lifecycle never mirrors");
+        assert!(!l.tick(Some(9)).mirrored);
+
+        l.start(None).unwrap();
+        log.lock().clear();
+        for _ in 1..=80u32 {
+            let expected = l.next_tick_mirrors();
+            let t = l.tick(expected.then_some(9));
+            assert_eq!(t.mirrored, expected);
+            let mirrored_now = log.lock().iter().any(|e| e == "window mirrored Some(9)");
+            assert_eq!(mirrored_now, expected);
+            log.lock().clear();
+        }
+
+        // wraparound: u32::MAX + 1 == 0, which is a multiple of MIRROR_EVERY
+        l.ticks = u32::MAX;
+        assert!(l.next_tick_mirrors());
+        assert!(l.tick(Some(9)).mirrored);
+
+        // stop suppresses mirroring; restarting resumes on the exact same schedule
+        l.stop();
+        assert!(!l.next_tick_mirrors());
+        assert!(!l.tick(Some(9)).mirrored);
+
+        l.start(None).unwrap();
+        log.lock().clear();
+        for _ in 1..=(MIRROR_EVERY * 2) {
+            let expected = l.next_tick_mirrors();
+            let t = l.tick(expected.then_some(9));
+            assert_eq!(t.mirrored, expected);
+        }
+    }
+
+    #[test]
     fn a_stopped_lifecycle_ticks_into_nothing() {
         let log = new_log();
         let (mut l, _w) = make(&log, false);
@@ -332,5 +467,52 @@ mod tests {
         w.set_first(false);
         l.on_taskbar_created(Some(3));
         assert_eq!(*log.lock(), vec!["window raised", "window mirrored Some(3)"]);
+    }
+
+    #[test]
+    fn beside_mode_waits_only_when_explorer_tray_is_absent() {
+        assert!(should_wait_for_explorer(false, None));
+        assert!(!should_wait_for_explorer(false, Some(0x100)));
+        assert!(!should_wait_for_explorer(true, None), "shell mode never waits for Explorer");
+        assert!(!should_wait_for_explorer(true, Some(0x100)));
+    }
+
+    #[test]
+    fn wait_for_explorer_returns_found_once_explorer_appears() {
+        let polls = std::cell::Cell::new(0u32);
+        let sleeps = std::cell::Cell::new(0u32);
+        let res = wait_for_explorer(
+            10,
+            || if polls.get() >= 3 { Some(0x55) } else { None },
+            || polls.set(polls.get() + 1),
+            || {
+                sleeps.set(sleeps.get() + 1);
+                false
+            },
+        );
+        assert_eq!(res, ExplorerWait::Found(0x55));
+        assert_eq!(polls.get(), 3);
+        assert_eq!(sleeps.get(), 2);
+    }
+
+    #[test]
+    fn wait_for_explorer_stops_when_cancelled() {
+        let polls = std::cell::Cell::new(0u32);
+        let res = wait_for_explorer(10, || None, || polls.set(polls.get() + 1), || polls.get() >= 2);
+        assert_eq!(res, ExplorerWait::Cancelled);
+        assert_eq!(polls.get(), 2);
+    }
+
+    #[test]
+    fn wait_for_explorer_times_out_after_limit_while_beating() {
+        let mut polls = 0u32;
+        let mut sleeps = 0u32;
+        let res = wait_for_explorer(4, || None, || polls += 1, || {
+            sleeps += 1;
+            false
+        });
+        assert_eq!(res, ExplorerWait::TimedOut);
+        assert_eq!(sleeps, 4);
+        assert_eq!(polls, 5, "one final check after the last wait");
     }
 }

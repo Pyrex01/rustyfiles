@@ -78,6 +78,9 @@ pub fn plan(to: Mode, now: &Facts, running_as_shell: bool) -> Plan {
         Mode::WithDock => (true, true, Some(true), Some(true), true, false),
         Mode::Shell => (true, true, Some(true), None, true, true),
     };
+    // (Linux: a start at sign-in opens a window there, as there is no tray icon to start beside yet, which no mode asks for; the
+    // switch is left to the user)
+    let start = start.filter(|_| !cfg!(target_os = "linux"));
     set(&mut p.default_fm, now.default_fm, fm);
     set(&mut p.catch_explorer, now.catch_explorer, catch);
     if let Some(bg) = bg {
@@ -97,9 +100,15 @@ pub fn plan(to: Mode, now: &Facts, running_as_shell: bool) -> Plan {
     p
 }
 
+/// Whether a mode can be chosen. A portable copy that can go away (`rf_win::portable::can_go_away`) does not become the program that
+/// opens folders (issue 6401), so it has no mode that would turn that on; where it is on already, every mode is as before.
+pub fn can_choose(to: Mode, now: &Facts, copy_can_go_away: bool) -> bool {
+    !copy_can_go_away || plan(to, now, false).default_fm != Some(true)
+}
+
 /// The facts of the plain settings (the rest live in Windows' registry and are read by the card).
 pub fn facts(s: &crate::settings::Settings, default_fm: bool, start_with_windows: bool, shell: Option<bool>) -> Facts {
-    Facts { default_fm, catch_explorer: s.catch_explorer_windows, background: s.run_in_background, start_with_windows, dock: s.dock_enabled, shell }
+    Facts { default_fm, catch_explorer: s.catch_explorer_windows, background: s.run_in_background, start_with_windows, dock: s.dock_enabled && !s.desktop_only, shell }
 }
 
 /// The plain settings of a plan put into `s` (the registry's part is the card's).
@@ -112,6 +121,10 @@ pub fn apply_settings(s: &mut crate::settings::Settings, plan: &Plan) {
     }
     if let Some(v) = plan.dock {
         s.dock_enabled = v;
+        if v {
+            // (a mode with the Dock was chosen: the desktop alone would keep it away)
+            s.desktop_only = false;
+        }
     }
 }
 
@@ -126,6 +139,8 @@ mod tests {
     #[test]
     fn the_switches_make_one_mode_or_custom() {
         assert_eq!(mode_of(&Facts::default()), Some(Mode::Beside));
+        // (Linux: no mode turns the start at sign-in on, since it opens a window there)
+        assert_eq!(plan(Mode::Instead, &Facts::default(), false).start_with_windows, (!cfg!(target_os = "linux")).then_some(true));
         assert_eq!(mode_of(&facts(false, false, true, false, false)), Some(Mode::Beside), "running in the background alone is still beside");
         assert_eq!(mode_of(&facts(true, true, true, false, false)), Some(Mode::Instead));
         assert_eq!(mode_of(&facts(true, true, true, true, false)), Some(Mode::WithDock));
@@ -157,12 +172,26 @@ mod tests {
         }
     }
 
+    /// Issue 6401: beside Explorer always stays, as it is the way back.
+    #[test]
+    fn a_portable_copy_has_no_mode_that_would_make_it_open_folders() {
+        for on in [false, true] {
+            let now = facts(on, on, on, false, false);
+            for to in Mode::ALL {
+                assert_eq!(can_choose(to, &now, true), on || to == Mode::Beside, "{to:?}, on already: {on}");
+                assert!(can_choose(to, &now, false), "{to:?}, an installed copy");
+            }
+        }
+        assert_eq!(plan(Mode::Beside, &facts(true, true, true, false, false), false).default_fm, Some(false));
+    }
+
     #[test]
     fn a_mode_changes_only_what_differs() {
         let now = facts(true, true, true, false, false);
         assert_eq!(plan(Mode::Instead, &Facts { start_with_windows: true, ..now }, false), Plan::default());
         let p = plan(Mode::WithDock, &now, false);
-        assert_eq!(p, Plan { dock: Some(true), start_with_windows: Some(true), ..Plan::default() });
+        // (on Linux the sign-in start is not part of a mode: `plan` leaves it to its own switch)
+        assert_eq!(p, Plan { dock: Some(true), start_with_windows: (!cfg!(target_os = "linux")).then_some(true), ..Plan::default() });
         // going back beside leaves the background and the start alone
         let p = plan(Mode::Beside, &now, false);
         assert_eq!((p.background, p.start_with_windows), (None, None));

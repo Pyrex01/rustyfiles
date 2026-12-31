@@ -7,12 +7,12 @@
 
 use std::sync::Arc;
 
-use gpui_kit::assets::IconName as L;
-use gpui_kit::component::input::{InputEvent, InputState};
-use gpui_kit::component::{Icon, h_flex, v_flex};
-use gpui_kit::prelude::FluentBuilder as _;
-use gpui_kit::*;
+use rf_ui::input::{InputEvent, InputState};
+use rf_ui::scrollbar::{Scrollbar, ScrollbarMode};
+use rf_ui::{Icon, IconName as L, tokens::{self, icon}};
+use gpui::*;
 use rf_core::propcols::{self as pc, Category, ChooserRow, ChosenColumns};
+use rf_ui::{FluentBuilder as _, h_flex, v_flex};
 use rf_win::propcols::{Listing, PropInfo};
 
 use crate::folder_view::prop_cols;
@@ -213,8 +213,10 @@ impl Render for ChooserView {
         let n = self.rows.len();
         let list = uniform_list("pc-list", n, cx.processor(|this, range, window, cx| this.render_rows(range, window, cx)))
             .track_scroll(&self.scroll)
-            .flex_1()
-            .px_2();
+            .size_full()
+            .pl_2()
+            // (the rows end where the scroll bar's track begins)
+            .pr(tokens::scroll::TRACK);
         let empty = (n == 0).then(|| {
             let msg = if self.loaded { t!("Eşleşen özellik yok") } else { t!("Özellikler yükleniyor…") };
             div().p_4().text_sm().text_color(p.text_secondary).child(msg)
@@ -258,19 +260,12 @@ impl Render for ChooserView {
                             .gap_3()
                             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child(t!("Sütunları seç")))
                             .child(
-                                div()
-                                    .h(px(34.))
-                                    .px_2()
-                                    .flex()
-                                    .items_center()
-                                    .rounded(theme::RADIUS_SM)
-                                    .bg(p.content_bg)
-                                    .border_1()
-                                    .border_color(p.accent)
-                                    .child(crate::text_menu::input(&self.input).appearance(false).prefix(Icon::new(L::Search).size(px(14.)).text_color(p.text_secondary))),
+                                crate::text_menu::input(&self.input).dialog(p.content_bg, p.accent)
+                                    .prefix(Icon::new(L::Search).size(icon::SM).text_color(p.text_secondary)),
                             ),
                     )
-                    .child(list)
+                    // (always shown while there is more, as on the pages of Settings: the list is far longer than the window)
+                    .child(div().relative().flex_1().min_h_0().child(list).child(Scrollbar::list("pc-scrollbar", &self.scroll, ScrollbarMode::Always)))
                     .children(empty)
                     .child(
                         h_flex()

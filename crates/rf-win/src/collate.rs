@@ -24,7 +24,11 @@ thread_local! {
 }
 
 /// Orders two characters the way the user's Windows does, which is how Explorer orders them.
+/// Capitals count as their small letter, as in the weights: Windows puts the Greek ς between σ
+/// and Σ, so three names could form a cycle (πασχα < πας < ΠΑΣΑ < πασχα) and the sort panicked.
 pub fn compare_chars(a: char, b: char) -> Ordering {
+    let small = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let (a, b) = (small(a), small(b));
     if a == b {
         return Ordering::Equal;
     }
@@ -139,8 +143,8 @@ mod tests {
         // first: one source of order per pair, so the weights win here. The sign's own follow-up,
         // not something to mix in (it would let three names form a cycle).
         assert_eq!(cmp("：", "3"), Ordering::Greater);
-        // accented letters keep the weights' place as well: after z, not beside e
-        assert_eq!(cmp("é", "f"), Ordering::Greater);
+        // accented Latin letters are the weights' too: beside their letter (rf_core::sort::latin_base), é after e and before f
+        assert_eq!(cmp("é", "f"), Ordering::Less);
         assert_eq!(cmp("é", "e"), Ordering::Greater);
     }
 
@@ -150,9 +154,9 @@ mod tests {
     /// included.
     #[test]
     fn the_order_is_total_over_every_triple_of_a_mixed_alphabet() {
-        const ALPHABET: [&str; 22] = [
+        const ALPHABET: [&str; 25] = [
             "-", "'", "_", "=", ":", "0", "3", "9", "a", "Z", "é", "ö", "白", "大", "苹", "あ", "。", "a1", "a01", "白1",
-            "白-", "a-",
+            "白-", "a-", "σχ", "ς", "Σα",
         ];
         for x in ALPHABET {
             for y in ALPHABET {

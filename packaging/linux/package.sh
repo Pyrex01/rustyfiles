@@ -49,11 +49,10 @@ BASENAME="rustyfiles-$VERSION-linux-$ARCH"
 echo "==> rustyfiles $VERSION for Linux $ARCH ($FORMATS)"
 
 if [[ "$SKIP_BUILD" = 0 ]]; then
-  (cd "$ROOT" && cargo build --release --locked -p rf-app --bin rustyfiles --bin directlook)
+  (cd "$ROOT" && cargo build --release --locked -p rf-app --bin rustyfiles)
 fi
 BIN="$CARGO_TARGET_DIR/release"
 [[ -x "$BIN/rustyfiles" ]] || { echo "error: $BIN/rustyfiles not found (build it or drop --skip-build)" >&2; exit 1; }
-[[ -x "$BIN/directlook" ]] || { echo "error: $BIN/directlook not found (build it or drop --skip-build)" >&2; exit 1; }
 
 WORK="$CARGO_TARGET_DIR/linux-package"
 STAGE="$WORK/root"
@@ -62,9 +61,7 @@ mkdir -p "$WORK"
 
 # ---- stage an FHS tree (shared by every format) -------------------------------------------------
 install -Dm755 "$BIN/rustyfiles" "$STAGE/usr/bin/rustyfiles"
-install -Dm755 "$BIN/directlook" "$STAGE/usr/bin/directlook"
 strip "$STAGE/usr/bin/rustyfiles" 2>/dev/null || true
-strip "$STAGE/usr/bin/directlook" 2>/dev/null || true
 install -Dm644 "$HERE/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
 mkdir -p "$STAGE/usr/share/metainfo"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$BUILD_DATE/g" \
@@ -129,7 +126,6 @@ if has rpm; then
   TOP="$WORK/rpmbuild"
   mkdir -p "$TOP"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
   install -m 755 "$STAGE/usr/bin/rustyfiles" "$TOP/SOURCES/rustyfiles"
-  install -m 755 "$STAGE/usr/bin/directlook" "$TOP/SOURCES/directlook"
   install -m 644 "$HERE/$APP_ID.desktop" "$TOP/SOURCES/rustyfiles.desktop"
   install -m 644 "$ROOT/crates/rf-app/assets/rustyfiles.png" "$TOP/SOURCES/rustyfiles.png"
   install -m 644 "$ROOT/crates/rf-app/assets/rustyfiles.svg" "$TOP/SOURCES/rustyfiles.svg"

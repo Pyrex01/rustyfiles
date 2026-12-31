@@ -21,6 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         GlobalHotKey.apply()
         Shortcuts.installMouseMonitor()
         MountWatcher.start()
+        setLeftOutListener(listener: LeftOutLinks())
         // sizes and dates speak the interface's language ("bayt", decimal comma)
         setEnglish(on: !AppSettings.speaksTurkish)
         // with its own words where it has them: "Przed chwilą", "5 min temu", "1,50 MB"
@@ -122,6 +123,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if parts.count > 1 { CommandPalette.demoType(parts[1]) }
             }
         }
+        // RF_DEMO_HYPERSEARCH=<text> (development): HyperSearch open, typed into
+        if let text = ProcessInfo.processInfo.environment["RF_DEMO_HYPERSEARCH"] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                HyperSearch.show()
+                HyperSearch.demoType(text)
+            }
+        }
         if ProcessInfo.processInfo.environment["RF_DEMO_STATUS"] != nil {
             StatusCenter.demo()
             DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
@@ -145,7 +153,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let wc = openWindow(at: home)
                 wc.openSettings(nil)
                 let page = env.split(separator: ":").dropFirst().first.map(String.init) ?? ""
-                if let p = SettingsPage.allCases.first(where: { "\($0)" == page }) { wc.showSettingsPage(p) }
+                if let p = SettingsPage.allCases.first(where: { "\($0)" == page }) {
+                    wc.showSettingsPage(p)
+                } else if let c = SettingsCategory.allCases.first(where: { "\($0)" == page }) {
+                    wc.list.settingsView?.show(category: c)
+                }
             } else if env == "downloads" {
                 // RF_START=downloads: HyperDownload's page
                 openWindow(at: BrowserTab.downloadsURL)
@@ -180,7 +192,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let main = self?.controllers.first?.window
             // RF_SNAPSHOT_POPOVER: the popover open over the window instead
             let popover = ProcessInfo.processInfo.environment["RF_SNAPSHOT_POPOVER"] != nil ? NSApp.windows.first { $0.className.contains("Popover") && $0.isVisible } : nil
-            let shown = popover ?? main?.attachedSheet ?? main?.childWindows?.last ?? main
+            // HyperSearch is a window of its own, drawn when it is open
+            let shown = popover ?? HyperSearch.window ?? main?.attachedSheet ?? main?.childWindows?.last ?? main
             guard let view = shown?.contentView?.superview,
                 let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)
             else { exit(1) }
@@ -190,6 +203,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let sheet = main?.attachedSheet { main?.endSheet(sheet) }
             DispatchQueue.main.async { exit(0) }
         }
+    }
+
+    /// A copy or a move still running is asked about, and stopped cleanly, before the app goes.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !Quit.settled, !RunningWork.current.isEmpty else { return .terminateNow }
+        Quit.stopWork { sender.reply(toApplicationShouldTerminate: $0) }
+        return .terminateLater
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -206,7 +226,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func saveSession() {
         // development copies (RF_NOFERRY) leave the real session alone
         guard !restoring, ProcessInfo.processInfo.environment["RF_NOFERRY"] == nil else { return }
-        Sessions.save(controllers.map { Sessions.Window(tabs: $0.tabAddresses, active: $0.activeTab) })
+        Sessions.save(controllers.map(\.session))
     }
 
     /// The first windows, as General › When rustyfiles starts says.
@@ -217,7 +237,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard !windows.isEmpty else { openWindow(at: home); return }
             restoring = true
             for w in windows {
-                openWindow(at: home).restore(w.tabs, active: w.active)
+                openWindow(at: home).restore(w.tabs, active: w.active, history: w)
             }
             restoring = false
             saveSession()
@@ -255,6 +275,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // open as tabs of one window, as the Windows app does with its command line (125);
         // ones that are gone are passed over
         var target: BrowserWindowController?
+        var picked: [String: [String]] = [:]
         for url in urls {
             if SmartFolder.isSmartFolder(url) {
                 openWindow(at: SmartFolder.url(url))
@@ -263,19 +284,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             var isDir: ObjCBool = false
             guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
             let asFolder = isDir.boolValue || (isArchive(path: url.path) && AppSettings.archivesAsFolders)
-            guard asFolder else {
-                openWindow(at: url.deletingLastPathComponent(), selecting: url.lastPathComponent)
-                continue
-            }
-            if let t = target {
-                t.openTab(url, activate: true)
+            // A revealed file shows its parent folder with the file selected. It follows the same
+            // window setting as a folder instead of always opening a new window (issue 4587).
+            let shown = asFolder ? url : url.deletingLastPathComponent()
+            let selecting: String? = asFolder ? nil : url.lastPathComponent
+            if let selecting { picked[shown.path, default: []].append(selecting) }
+            // Tabs › Switch to the tab that already shows a folder: the frontmost window's first, with
+            // every file shown at once selected in it.
+            let windows = NSApp.orderedWindows.compactMap { $0.windowController as? BrowserWindowController } + controllers
+            if AppSettings.reuseExistingTab, let open = windows.first(where: { $0.showOpenTab(shown, selecting: picked[shown.path] ?? []) }) {
+                target = open
+            } else if let t = target {
+                t.openTab(shown, activate: true, selecting: selecting)
             } else if !AppSettings.externalInNewWindow, let front = frontController {
                 // General › Folders opened from other apps open in a new window; off: a tab
-                front.openTab(url, activate: true)
+                front.openTab(shown, activate: true, selecting: selecting)
                 front.window?.makeKeyAndOrderFront(nil)
                 target = front
             } else {
-                target = openWindow(at: url)
+                target = openWindow(at: shown, selecting: selecting)
             }
         }
     }
@@ -327,10 +354,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return wc
     }
 
+    /// Combines all open browser windows' tabs into the active window (Finder's Window › Merge All Windows).
+    @objc func mergeAllBrowserWindows(_ sender: Any?) {
+        guard controllers.count > 1,
+            let target = controllers.first(where: { $0.window?.isKeyWindow == true }) ?? controllers.first
+        else { return }
+        let others = controllers.filter { $0 !== target }
+        for other in others {
+            for url in other.tabURLs { target.openTab(url, activate: false) }
+            other.window?.close()
+        }
+        target.window?.makeKeyAndOrderFront(nil)
+    }
+
     @objc func newWindow(_ sender: Any?) {
         let key = NSApp.keyWindow?.windowController as? BrowserWindowController
         openWindow(at: key?.current ?? home)
     }
+
+    /// rustyfiles › Empty Trash… (⇧⌘⌫, as in Finder).
+    @objc func emptyTrash(_ sender: Any?) { TrashBin.empty(window: frontController?.window) }
 
     /// rustyfiles › Check for Updates…: a look now, its answer shown; a downloaded version
     /// offers the restart at once.

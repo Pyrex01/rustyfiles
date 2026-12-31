@@ -5,13 +5,13 @@
 //! The words are passed a translator (`Words`) instead of reading the app's language, so a test can ask for both languages in the
 //! same run without touching the global one; every Turkish text used here has its English pair in `i18n_en` (a test checks that).
 
-use gpui_kit::assets::IconName as L;
+use rf_ui::IconName as L;
 use rf_win::sysstatus::audio::{AudioSnapshot, VolumeGlyph};
 use rf_win::sysstatus::bluetooth::{BluetoothSnapshot, Power};
 use rf_win::sysstatus::inuse::InUse;
 use rf_win::sysstatus::toggles::PowerMode;
 use rf_win::sysstatus::media::{MediaSession, Timeline};
-use rf_win::sysstatus::network::{DnsOwner, Link, NetworkGlyph, NetworkSnapshot, Reach, dns_owner, router_page, wifi_steps};
+use rf_win::sysstatus::network::{DnsOwner, Link, NetworkGlyph, NetworkSnapshot, Reach, SIGN_IN_PAGE, dns_owner, router_page, wifi_steps};
 use rf_win::sysstatus::power::BatterySnapshot;
 use rf_win::sysstatus::wifi::{Listing, WifiSnapshot};
 
@@ -40,6 +40,8 @@ pub const IN_USE_H: f32 = 20.0;
 pub const DETAIL_PAD: f32 = 8.0;
 pub const DETAIL_HEAD_H: f32 = 32.0;
 pub const DETAIL_ROW_H: f32 = 30.0;
+/// A detail row with a subtitle line under its title (connected / connecting Bluetooth device).
+pub const DETAIL_TWO_LINE_ROW_H: f32 = 42.0;
 /// The rows a detail's card shows without the panel growing for it, when it has that many: see [`sections`].
 pub const DETAIL_USABLE_ROWS: usize = 5;
 /// A press on a radio's button is the state its tile shows for this long, while Windows has not yet said so.
@@ -151,6 +153,8 @@ pub struct Shown {
     pub brightness: usize,
     /// What is opened out, and how many rows it has; `None` while nothing is.
     pub detail: Option<(Detail, usize)>,
+    /// How many of those rows have a second line ([`DETAIL_TWO_LINE_ROW_H`]).
+    pub tall_rows: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -190,6 +194,12 @@ impl Area {
     /// covers, growing to the card's height where that is more. Never past its ends, whatever the spring does.
     pub fn place(&self, t: f32) -> f32 {
         self.room + (self.height - self.room) * t.clamp(0.0, 1.0)
+    }
+
+    /// The open detail wants another height and the glass is still on its way there, `short` px less high than it will be (below 0:
+    /// higher): the card has the room the glass gives it.
+    pub fn go_with_the_glass(&mut self, short: f32) {
+        self.height = (self.height - short).max(0.0);
     }
 
     /// The card's own height then: it GROWS from nothing at the edge that stays, and the spring may carry it a little past.
@@ -261,7 +271,11 @@ pub fn layout(s: &Shown) -> Layout {
     let (before, covered, mut after) = if upwards { (Vec::new(), all, tail) } else { (all, tail, Vec::new()) };
     after.push(Section::Bottom);
     let room = covered.iter().map(section_height).sum::<f32>() + GAP * covered.len().saturating_sub(1) as f32;
-    let area = Area { kind, height: room.max(detail_height(rows.min(DETAIL_USABLE_ROWS))), covered, room, upwards };
+    // (two-line rows make the card taller. It was no taller than five rows of ONE line, so four devices, two of them connected, pushed
+    // the link to Windows' Bluetooth page under the card's edge)
+    let usable = rows.min(DETAIL_USABLE_ROWS);
+    let wants = detail_height(usable) + s.tall_rows.min(usable) as f32 * (DETAIL_TWO_LINE_ROW_H - DETAIL_ROW_H);
+    let area = Area { kind, height: room.max(wants), covered, room, upwards };
     Layout { before, area: Some(area), after }
 }
 
@@ -298,6 +312,43 @@ pub fn height_at(s: &Shown, t: f32) -> f32 {
     let parts = l.before.len() + l.after.len() + usize::from(l.area.is_some());
     let sum: f32 = l.before.iter().chain(&l.after).map(section_height).sum::<f32>() + l.area.as_ref().map_or(0.0, |a| a.place(t) - a.spare_gap(t));
     2.0 * PAD + sum + GAP * parts.saturating_sub(1) as f32
+}
+
+/// A section as it is drawn while the panel's glass is still on its way to the height the sections want: `hidden` px of it (and of
+/// the gap under it) are not there yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    /// `of`: how much there is to hide of it, for the fade of one that is new; 0 for one that only got taller.
+    Section { section: Section, hidden: f32, of: f32 },
+    /// The room (px) a section that is gone still has.
+    Gone(f32),
+}
+
+/// The sections while the glass goes from the height of `rest` (what stood there at rest) to the one of `now`; `short` is how much
+/// shorter than its end the glass is at this moment (below 0: taller). A section that comes grows WITH the glass and one that goes
+/// leaves its room with it. (The displays answer some 200 ms after the panel is on the screen: the brightness card stood there
+/// whole at once, everything above it jumped up by its height, and the top was cut off until the glass had followed.)
+pub fn parts(rest: &[Section], now: &[Section], short: f32) -> Vec<Part> {
+    let same = |a: &Section, b: &Section| std::mem::discriminant(a) == std::mem::discriminant(b);
+    let mut left = short.max(0.0);
+    let mut out = Vec::with_capacity(now.len() + 1);
+    // (from the bottom, the edge that stays, to the top)
+    for s in now.iter().rev() {
+        let old = rest.iter().find(|r| same(r, s));
+        let of = section_height(s) - old.map_or(-GAP, section_height);
+        let hidden = if rest.is_empty() { 0.0 } else { left.min(of.max(0.0)) };
+        left -= hidden;
+        out.push(Part::Section { section: *s, hidden, of: if old.is_none() { of } else { 0.0 } });
+    }
+    out.reverse();
+    if short < 0.0
+        && let Some(gone) = rest.iter().position(|r| !now.iter().any(|s| same(r, s)))
+    {
+        // (above the first of the sections that stood under it and still stand)
+        let under = rest[gone + 1..].iter().find_map(|r| now.iter().position(|s| same(r, s))).unwrap_or(now.len());
+        out.insert(under, Part::Gone(-short));
+    }
+    out
 }
 
 /// How far a detail is opened out, moving on a spring: 0 folded, 1 open, a little past either on the way (the bounce). A motion
@@ -388,7 +439,8 @@ pub fn detail_rows(d: Detail, audio: Option<&AudioSnapshot>, mic: Option<&AudioS
         // (the programs' rows are the panel's own to count: `mixer_rows`)
         Detail::Mixer => 0,
         Detail::Wifi => match wifi {
-            Some(w) if w.power == Power::On && w.listing == Listing::Denied => 3,
+            // (the sentence about the location permission is two rows tall)
+            Some(w) if w.power == Power::On && w.listing == Listing::Denied => 4,
             Some(w) if w.power == Power::On && !w.networks.is_empty() => w.networks.len() + 1,
             _ => 2,
         },
@@ -501,6 +553,14 @@ pub fn mixer_slot(apps: &[usize], slot: usize) -> Option<(usize, Option<usize>)>
     None
 }
 
+/// A slider of the mixer was set to `level`: it is kept beside the levels of the other sliders set since the list was last read
+/// (the list is read only every few seconds: with one place for all of them, moving the next slider drew the one before at its old
+/// level again until then).
+pub fn mixer_set<K: PartialEq>(set: &mut Vec<(K, f32)>, key: K, level: f32) {
+    set.retain(|(k, _)| *k != key);
+    set.push((key, level));
+}
+
 /// The width the open item of a row of `items` has, when the row is `room` wide: what the others, as round buttons, leave it.
 pub fn open_width(items: usize, room: f32) -> f32 {
     (room - items.saturating_sub(1) as f32 * (HEAD + ROW_GAP)).max(0.0)
@@ -550,13 +610,19 @@ pub enum Quick {
     Cast,
 }
 
-/// What the three switching buttons are at now.
+/// What the quick buttons reflect now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct QuickState {
     pub dark: bool,
     pub awake: bool,
     /// `None`: Windows tells no power mode here, and there is no such button.
     pub power: Option<PowerMode>,
+    /// Windows' energy saver (battery saver before it) is on. It holds the power mode at best power efficiency: a mode asked for
+    /// then is taken and at once undone, and Windows' own Settings do not let the mode be changed while it is on.
+    pub saver: bool,
+    pub night_light: bool,
+    pub focus: bool,
+    pub airplane: bool,
 }
 
 impl Quick {
@@ -601,11 +667,22 @@ impl Quick {
         }
     }
 
+    /// The page a press opens now: [`Quick::page`], and for the power mode, while energy saver holds it, Windows' page of energy
+    /// saver, where it is turned off. (Before, the press asked for the next mode, Windows put efficiency back, and the button
+    /// seemed to do nothing.)
+    pub fn page_at(self, s: &QuickState) -> Option<&'static str> {
+        match self {
+            Quick::Power if s.saver => Some("ms-settings:batterysaver"),
+            _ => self.page(),
+        }
+    }
+
     pub fn icon(self, s: &QuickState) -> L {
         match self {
             Quick::Dark => L::Moon,
             Quick::Awake => L::Coffee,
             Quick::Power => match s.power {
+                _ if s.saver => L::Leaf,
                 Some(PowerMode::Efficiency) => L::Leaf,
                 Some(PowerMode::Performance) => L::Zap,
                 _ => L::Gauge,
@@ -623,7 +700,10 @@ impl Quick {
         match self {
             Quick::Dark => s.dark,
             Quick::Awake => s.awake,
-            Quick::Power => s.power.is_some_and(|m| m != PowerMode::Balanced),
+            Quick::Power => s.saver || s.power.is_some_and(|m| m != PowerMode::Balanced),
+            Quick::NightLight => s.night_light,
+            Quick::Focus => s.focus,
+            Quick::Airplane => s.airplane,
             _ => false,
         }
     }
@@ -631,6 +711,7 @@ impl Quick {
     /// What the button says under the pointer: its name, and for the power mode which one it is at.
     pub fn tip(self, s: &QuickState, w: Words) -> &'static str {
         match (self, s.power) {
+            (Quick::Power, _) if s.saver => (w.tr)("Güç modu: enerji tasarrufu açık"),
             (Quick::Power, Some(PowerMode::Efficiency)) => (w.tr)("Güç modu: en iyi verimlilik"),
             (Quick::Power, Some(PowerMode::Performance)) => (w.tr)("Güç modu: en iyi performans"),
             (Quick::Power, _) => (w.tr)("Güç modu: dengeli"),
@@ -719,18 +800,28 @@ pub fn signal_word(bars: u8, w: Words) -> &'static str {
     }
 }
 
+/// What a connection that is there says of how far it reaches: connected, a sign-in wanted first (Windows' "Action needed"), or
+/// no internet.
+pub fn reach_word(reach: Reach, w: Words) -> &'static str {
+    match reach {
+        Reach::Internet => (w.tr)("Bağlı"),
+        Reach::SignIn => (w.tr)("Eylem gerekiyor"),
+        Reach::Local | Reach::None => (w.tr)("İnternet yok"),
+    }
+}
+
 pub fn network_text(s: &NetworkSnapshot, w: Words) -> TileText {
     let tr = w.tr;
     let t = |title: String, subtitle: String, active: bool| TileText { title, subtitle, active };
     match &s.link {
         Link::Disconnected => t(tr("Ağ").into(), tr("Bağlı değil").into(), false),
-        Link::Ethernet => t("Ethernet".into(), if s.reach == Reach::Internet { tr("Bağlı") } else { tr("İnternet yok") }.into(), true),
+        Link::Ethernet => t("Ethernet".into(), reach_word(s.reach, w).into(), true),
         Link::WiFi { name, bars } => {
             let title = if name.trim().is_empty() { "Wi-Fi".to_string() } else { name.clone() };
-            let state = if s.reach == Reach::Internet { signal_word(*bars, w) } else { tr("İnternet yok") };
+            let state = if s.reach == Reach::Internet { signal_word(*bars, w) } else { reach_word(s.reach, w) };
             t(title, format!("Wi-Fi · {state}"), true)
         }
-        Link::Cellular => t(tr("Hücresel").into(), if s.reach == Reach::Internet { tr("Bağlı") } else { tr("İnternet yok") }.into(), true),
+        Link::Cellular => t(tr("Hücresel").into(), reach_word(s.reach, w).into(), true),
         Link::Other => t(tr("Ağ").into(), tr("Bağlı").into(), true),
     }
 }
@@ -744,8 +835,7 @@ pub fn wired_text(enabled: bool, net: Option<&NetworkSnapshot>, w: Words) -> Til
         return t(tr("Kapalı"), false);
     }
     match net.map(|n| (&n.link, n.reach)) {
-        Some((Link::Ethernet, Reach::Internet)) => t(tr("Bağlı"), true),
-        Some((Link::Ethernet, _)) => t(tr("İnternet yok"), true),
+        Some((Link::Ethernet, reach)) => t(reach_word(reach, w), true),
         _ => t(tr("Bağlı değil"), true),
     }
 }
@@ -848,10 +938,11 @@ pub fn network_rows(s: &NetworkSnapshot, w: Words) -> Vec<NetRow> {
     let row = |name: &'static str, value: String, open: Option<String>| NetRow { name: tr(name).to_string(), value, open };
     let state = match (&s.link, s.reach) {
         (Link::Disconnected, _) => tr("Bağlı değil"),
-        (_, Reach::Internet) => tr("Bağlı"),
-        _ => tr("İnternet yok"),
+        (_, reach) => reach_word(reach, w),
     };
-    let mut rows = vec![row("Durum", state.to_string(), None)];
+    // (a network that wants a sign-in: its state is the way to the sign-in page, as Windows' "Open browser" is)
+    let sign_in = (s.link != Link::Disconnected && s.reach == Reach::SignIn).then(|| SIGN_IN_PAGE.to_string());
+    let mut rows = vec![row("Durum", state.to_string(), sign_in)];
     if let Some(a) = s.address.as_ref().filter(|a| !a.trim().is_empty()) {
         rows.push(row("IP adresi", a.clone(), None));
     }
@@ -884,6 +975,37 @@ pub fn bluetooth_text(s: &BluetoothSnapshot, w: Words) -> TileText {
     TileText { title: "Bluetooth".into(), subtitle, active: s.power == Power::On }
 }
 
+/// What the Bluetooth tile shows while an audio connect request is in flight: if nothing is connected yet, shows
+/// "Connecting…" instead of "On" so the tile stays consistent with the Bluetooth list below it.
+pub fn bluetooth_tile_text(s: &BluetoothSnapshot, connecting: bool, w: Words) -> TileText {
+    let mut text = bluetooth_text(s, w);
+    if connecting && s.power == Power::On && s.connected.is_empty() {
+        text.subtitle = (w.tr)("Bağlanıyor…").to_string();
+    }
+    text
+}
+
+/// Whether a pending connect (`true`) or disconnect (`false`) click is still active for `address`.
+/// Clears immediately once `connected` matches what was asked or `wait_ms` has elapsed.
+pub fn bt_busy_for(busy: Option<(&str, bool, u64)>, address: Option<&str>, connected: bool, wait_ms: u64) -> Option<bool> {
+    let (addr, want_connected, age_ms) = busy?;
+    let dev_addr = address?;
+    (dev_addr.eq_ignore_ascii_case(addr) && age_ms < wait_ms && want_connected != connected).then_some(want_connected)
+}
+
+/// Whether a pending Bluetooth sound action has finished (or been invalidated by radio off, device removal, or timeout)
+/// and should be cleared when `snap` arrives.
+pub fn bt_busy_done(busy: (&str, bool, u64), snap: &BluetoothSnapshot, wait_ms: u64) -> bool {
+    let (addr, want_connected, age_ms) = busy;
+    if snap.power != Power::On || age_ms >= wait_ms {
+        return true;
+    }
+    match snap.devices.iter().find(|d| d.address.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(addr))) {
+        Some(d) => d.connected == want_connected,
+        None => true,
+    }
+}
+
 pub fn battery_text(s: &BatterySnapshot, w: Words) -> TileText {
     let tr = w.tr;
     let level = s.percent.map(|p| (w.pct)(p));
@@ -908,6 +1030,17 @@ pub fn battery_text(s: &BatterySnapshot, w: Words) -> TileText {
 /// The line under the sound slider: the default output device's name.
 pub fn sound_device_text(s: &AudioSnapshot, w: Words) -> String {
     if s.device.trim().is_empty() { (w.tr)("Ses aygıtı").to_string() } else { s.device.clone() }
+}
+
+/// How long the media card stays when its session goes away. Chrome ends its session at every change of track on some sites and
+/// starts the next one a moment later (one to four seconds in a video on Discord, 2026-12-26): the card went and came back, and the
+/// whole panel shrank and grew with it.
+pub const MEDIA_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Whether the media card is left as it is for [`MEDIA_WAIT`] now that `new` came in: only when it showed a session (`had`) and there
+/// is none left. A machine with no media service has nothing to wait for.
+pub fn waits_for_media(had: bool, new: &rf_win::sysstatus::media::MediaSnapshot) -> bool {
+    had && new.available && new.session.is_none()
 }
 
 /// The three lines of the media card: the program, the title, the artist. A session without a title shows the program's name
@@ -948,12 +1081,16 @@ pub fn signal_icon(bars: u8) -> L {
     network_icon(NetworkGlyph::WiFi(wifi_steps(bars)))
 }
 
-/// The Wi-Fi tile's symbol: off, on, or the strength of the network it is on.
-pub fn wifi_icon(s: &WifiSnapshot) -> L {
+/// The tile and connected row use the Dock's reading for the same network. A scan can be older or see a stronger access point.
+pub fn wifi_icon(s: &WifiSnapshot, net: Option<&NetworkSnapshot>) -> L {
     if s.power != Power::On {
         return L::WifiOff;
     }
-    s.connected().map_or(L::Wifi, |n| signal_icon(n.bars))
+    let connected = s.connected();
+    match net.map(|n| &n.link) {
+        Some(Link::WiFi { name, bars }) if connected.is_none_or(|n| &n.ssid == name) => signal_icon(*bars),
+        _ => connected.map_or(L::Wifi, |n| signal_icon(n.bars)),
+    }
 }
 
 pub fn volume_icon(g: VolumeGlyph) -> L {
@@ -978,6 +1115,11 @@ pub fn battery_icon(s: &BatterySnapshot) -> L {
     if s.charging {
         return L::BatteryCharging;
     }
+    // plugged in, and Windows says it is not filling: full, or held at a charge limit (issue 6490: the same picture as on battery, so
+    // nothing changed when the charger went in)
+    if s.on_ac {
+        return L::BatteryPlugged;
+    }
     match s.percent {
         None => L::Battery,
         Some(0..=10) => L::BatteryWarning,
@@ -995,6 +1137,80 @@ pub enum BatteryTone {
     Charging,
     Low,
     Critical,
+}
+
+/// The battery button with `dock_battery_block` on, drawn as Samsung's One UI 7 draws its status bar battery: a rounded block whose
+/// background fills from the left as far as the level, with the number in it and before the number a small picture of the state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BatteryBlock {
+    /// How far the background is filled, 0..=1.
+    pub fill: f32,
+    /// The number in it ("85"), without the percent sign as on the phone; empty when Windows does not know the level.
+    pub number: String,
+    /// A bolt while it charges, a plug while it is plugged in and not filling, an exclamation mark (`L::TriangleAlert`, drawn as a bare "!") when it is all but empty, a leaf with
+    /// battery saver.
+    pub glyph: Option<L>,
+    /// The fill's colour: the text's, green while it charges, orange and red as it runs low.
+    pub tone: BatteryTone,
+}
+
+pub fn battery_block(s: &BatterySnapshot) -> BatteryBlock {
+    let tone = battery_tone(s);
+    BatteryBlock {
+        fill: s.percent.map_or(0.0, |p| f32::from(p.min(100)) / 100.0),
+        number: s.percent.map(|p| p.to_string()).unwrap_or_default(),
+        // (the block shows no symbol, so the bolt is its picture too; and with the red fill only a sliver wide, the "!" is what
+        // says the battery is all but empty, as the plain symbol's warning battery does. It wins over battery saver's leaf, which
+        // Windows turns on by itself at 20 % and so would always be there by then.)
+        glyph: if s.charging {
+            Some(L::Zap)
+        } else if s.on_ac {
+            Some(L::Plug)
+        } else if tone == BatteryTone::Critical {
+            Some(L::TriangleAlert)
+        } else {
+            s.saver.then_some(L::Leaf)
+        },
+        tone,
+    }
+}
+
+/// The outline of the battery block's fill: the block's rounded rectangle (`w` by `h`, corners `r`) cut off at `fill_w` from its
+/// left. A plain bar rounded on its left only follows the block's corners while it is at least a corner wide; at a few percent it
+/// is narrower than the corner, and its square ends stuck out over the block's rounded edge. Points clockwise from the top left
+/// corner's curve, in the block's own coordinates; empty when nothing is filled.
+pub fn battery_fill_outline(w: f32, h: f32, r: f32, fill_w: f32) -> Vec<(f32, f32)> {
+    if fill_w <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return Vec::new();
+    }
+    let r = r.min(w / 2.0).min(h / 2.0).max(0.0);
+    // the rounded rectangle, each corner a quarter circle of a few straight pieces (at 5 px no one sees the facets)
+    const STEPS: usize = 6;
+    let corners = [(w - r, r, -90.0f32), (w - r, h - r, 0.0), (r, h - r, 90.0), (r, r, 180.0)];
+    let mut shape = Vec::with_capacity(4 * (STEPS + 1));
+    for (cx, cy, start) in corners {
+        for i in 0..=STEPS {
+            let a = (start + 90.0 * i as f32 / STEPS as f32).to_radians();
+            shape.push((cx + r * a.cos(), cy + r * a.sin()));
+        }
+    }
+    if fill_w >= w {
+        return shape;
+    }
+    // keep what lies left of `fill_w` (the shape is convex, so one cut along a single line is the whole clip)
+    let mut out = Vec::with_capacity(shape.len() + 2);
+    for i in 0..shape.len() {
+        let (a, b) = (shape[i], shape[(i + 1) % shape.len()]);
+        let (a_in, b_in) = (a.0 <= fill_w, b.0 <= fill_w);
+        if a_in {
+            out.push(a);
+        }
+        if a_in != b_in {
+            let t = (fill_w - a.0) / (b.0 - a.0);
+            out.push((fill_w, a.1 + t * (b.1 - a.1)));
+        }
+    }
+    out
 }
 
 /// The battery's tone, from its last reading. 25 % and 15 % are where the orange and the red start.
@@ -1066,6 +1282,61 @@ pub fn volume_chime_delay(since_last_ms: Option<u64>) -> Option<u64> {
 mod tests {
     use super::*;
     use rf_win::sysstatus::network::Reach;
+
+    /// Bluetooth's list after Wi-Fi's, with a row less: the panel is as high as its glass in every frame, so that the tiles stand
+    /// at the glass's top and do not jump by the row.
+    #[test]
+    fn a_shorter_list_takes_the_height_with_the_glass() {
+        let shown = |rows| Shown { tiles: 3, detail: Some((Detail::Wifi, rows)), ..Shown::default() };
+        let (tall, low) = (height_at(&shown(5), 1.0), height_at(&shown(4), 1.0));
+        assert_eq!(tall - low, DETAIL_ROW_H);
+        for glass in [tall, low + 12.0, low, low - 2.0] {
+            let mut area = layout(&shown(4)).area.unwrap();
+            let at_rest = area.height;
+            area.go_with_the_glass(low - glass);
+            assert_eq!(low - at_rest + area.place(1.0), glass);
+            assert_eq!(area.card(1.0), area.height);
+        }
+    }
+
+    /// The displays answer when the panel already stands: their card grows with the glass, and what is above it never jumps.
+    #[test]
+    fn a_card_that_comes_late_grows_with_the_glass() {
+        let rest = [Section::Tiles(2), Section::Media, Section::Sound];
+        let now = [Section::Tiles(2), Section::Media, Section::Sound, Section::Brightness(1)];
+        let full = BRIGHTNESS_H + GAP;
+        // the room of everything that is drawn, gaps included
+        let room = |p: &[Part]| -> f32 {
+            p.iter().map(|p| match p { Part::Section { section, hidden, .. } => section_height(section) + GAP - hidden, Part::Gone(h) => *h }).sum()
+        };
+        let whole = |s: &[Section]| s.iter().map(|s| section_height(s) + GAP).sum::<f32>();
+        for short in [full, 60.0, 5.0, 0.0] {
+            let p = parts(&rest, &now, short);
+            assert_eq!(p[3], Part::Section { section: Section::Brightness(1), hidden: short, of: full });
+            assert!(matches!(p[..3], [Part::Section { hidden: 0.0, .. }, Part::Section { hidden: 0.0, .. }, Part::Section { hidden: 0.0, .. }]));
+            assert_eq!(room(&p), whole(&now) - short);
+        }
+        // the glass swings a little past its end: nothing is hidden, and nothing is made up for it
+        assert!(parts(&rest, &now, -3.0).iter().all(|p| matches!(p, Part::Section { hidden: 0.0, .. })));
+        // two at once share what is missing, and a second row of tiles comes the same way, without a fade
+        let p = parts(&[Section::Tiles(1), Section::Sound], &now, 100.0);
+        assert_eq!(room(&p), whole(&now) - 100.0);
+        assert!(matches!(p[0], Part::Section { of: 0.0, .. }));
+    }
+
+    #[test]
+    fn a_card_that_goes_leaves_its_room_with_the_glass() {
+        let rest = [Section::Tiles(2), Section::Media, Section::Sound];
+        let now = [Section::Tiles(2), Section::Sound];
+        let p = parts(&rest, &now, -40.0);
+        assert_eq!(p[1], Part::Gone(40.0));
+        assert_eq!(p.len(), 3);
+        assert_eq!(parts(&rest, &now, 0.0).len(), 2);
+        // the last one above the bottom row
+        assert_eq!(parts(&rest, &rest[..2], -40.0)[2], Part::Gone(40.0));
+        // a panel that has just opened has no rest to come from
+        assert!(parts(&[], &now, 50.0).iter().all(|p| matches!(p, Part::Section { hidden: 0.0, .. })));
+    }
 
     fn tr_tr(s: &'static str) -> &'static str {
         s
@@ -1241,10 +1512,23 @@ mod tests {
     /// a machine has and has not, a detail has a place, a folded detail is the panel without one, and an open one never makes the
     /// panel shorter.
     #[test]
+    fn two_line_rows_make_the_card_taller_and_a_long_list_scrolls() {
+        let list = |rows, tall_rows| Shown { tiles: 2, detail: Some((Detail::Bluetooth, rows)), tall_rows, ..Default::default() };
+        let tall = |s: &Shown| layout(s).area.unwrap().height;
+        assert_eq!(tall(&list(3, 1)), detail_height(3) + DETAIL_TWO_LINE_ROW_H - DETAIL_ROW_H);
+        let more = |rows: usize| rows as f32 * (DETAIL_TWO_LINE_ROW_H - DETAIL_ROW_H);
+        // four devices, two of them connected, and the link under them: all five rows are seen
+        assert_eq!(tall(&list(5, 2)), detail_height(5) + more(2));
+        // a longer list is as tall as five rows, however many are connected
+        assert_eq!(tall(&list(6, 2)), detail_height(DETAIL_USABLE_ROWS) + more(2));
+        assert_eq!(tall(&list(12, 9)), detail_height(DETAIL_USABLE_ROWS) + more(DETAIL_USABLE_ROWS));
+    }
+
+    #[test]
     fn a_detail_has_its_place_on_every_machine() {
         for bits in 0u32..(1 << 8) {
             let on = |bit: u32| bits & (1 << bit) != 0;
-            let base = Shown { tiles: [0, 1, 2, 3][(bits & 3) as usize], media: on(2), sound: on(3), brightness: [0, 1, 2, 4][((bits >> 6) & 3) as usize] * usize::from(on(4)), in_use: on(5), detail: None };
+            let base = Shown { tiles: [0, 1, 2, 3][(bits & 3) as usize], media: on(2), sound: on(3), brightness: [0, 1, 2, 4][((bits >> 6) & 3) as usize] * usize::from(on(4)), in_use: on(5), ..Default::default() };
             for d in [Detail::Outputs, Detail::Inputs, Detail::Wifi, Detail::Bluetooth, Detail::Network] {
                 for rows in [1usize, 2, 6, 30] {
                     let open = Shown { detail: Some((d, rows)), ..base };
@@ -1374,12 +1658,12 @@ mod tests {
         let dev = |id: &str| rf_win::sysstatus::audio::Device { id: id.into(), name: id.into(), default: false };
         let audio = AudioSnapshot { available: true, devices: vec![dev("a"), dev("b"), dev("c")], ..Default::default() };
         assert_eq!(detail_rows(Detail::Outputs, Some(&audio), None, None, None, None), 4, "the devices and the link");
-        // Wi-Fi: a line and the link while there is no list; the networks and the link; the location text, its link and the link
+        // Wi-Fi: a line and the link while there is no list; the networks and the link; the location text (two rows), its link and the link
         assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&wifi(Power::Off, &[])), None, None), 2);
         assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&wifi(Power::On, &[])), None, None), 2);
         assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&wifi(Power::On, &[("a", 1, false), ("b", 2, false), ("c", 3, true)])), None, None), 4);
         let denied = WifiSnapshot { listing: Listing::Denied, ..wifi(Power::On, &[]) };
-        assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&denied), None, None), 3);
+        assert_eq!(detail_rows(Detail::Wifi, None, None, Some(&denied), None, None), 4);
         assert_eq!(detail_rows(Detail::Wifi, None, None, None, None, None), 2);
         // Bluetooth: the same shape
         assert_eq!(detail_rows(Detail::Bluetooth, None, None, None, Some(&bt(Power::Off, &[])), None), 2);
@@ -1396,6 +1680,10 @@ mod tests {
         assert_eq!(pairs(&eth, EN), [pair("Status", "Connected"), pair("IP address", "192.168.1.20")]);
         assert_eq!(network_rows(&net(Link::Ethernet, Reach::Local), EN)[0].value, "No internet");
         assert_eq!(network_rows(&net(Link::Disconnected, Reach::None), TR)[0].value, "Bağlı değil");
+        // a network that wants a sign-in: the state says so and is the way to the sign-in page
+        let portal = network_rows(&net(Link::WiFi { name: "Train".into(), bars: 4 }, Reach::SignIn), EN);
+        assert_eq!((portal[0].value.as_str(), portal[0].open.as_deref()), ("Action needed", Some(SIGN_IN_PAGE)));
+        assert_eq!(network_rows(&net(Link::Ethernet, Reach::Local), EN)[0].open, None);
         // the modem (a click opens its own pages), whose the name servers are, the speed
         eth.gateway = Some("192.168.1.1".into());
         eth.dns = vec!["fe80::1".into(), "1.1.1.1".into(), "1.0.0.1".into(), "192.168.1.1".into()];
@@ -1416,7 +1704,7 @@ mod tests {
 
     #[test]
     fn the_sections_stand_in_their_order_and_a_list_of_devices_covers_all_that_is_above_the_sound_card() {
-        let all = Shown { in_use: true, tiles: 3, media: true, sound: true, brightness: 4, detail: None };
+        let all = Shown { in_use: true, tiles: 3, media: true, sound: true, brightness: 4, ..Default::default() };
         assert_eq!(sections(&all), vec![Section::InUse, Section::Tiles(2), Section::Media, Section::Sound, Section::Brightness(4), Section::Bottom]);
         // one card for the speaker and the microphone, one for the displays however many: the panel is no taller for them
         assert_eq!(height(&all), 2.0 * PAD + IN_USE_H + 2.0 * TILE_H + GAP + MEDIA_H + SOUND_H + BRIGHTNESS_H + BOTTOM_H + 5.0 * GAP);
@@ -1516,7 +1804,7 @@ mod tests {
     #[test]
     fn the_quick_buttons_are_the_ones_not_hidden_and_say_what_they_are_at() {
         let none = |_: &str| false;
-        let state = QuickState { dark: true, awake: false, power: Some(PowerMode::Balanced) };
+        let state = QuickState { dark: true, awake: false, power: Some(PowerMode::Balanced), saver: false, ..Default::default() };
         assert_eq!(quick_buttons(&none, &state), Quick::ALL);
         // no power mode told by Windows: no such button
         let no_power = QuickState { power: None, ..state };
@@ -1528,7 +1816,10 @@ mod tests {
         assert!(quick_buttons(&|k| k == "quick", &state).is_empty());
         // lit, symbol and words
         assert!(Quick::Dark.lit(&state) && !Quick::Awake.lit(&state) && !Quick::Power.lit(&state) && !Quick::Cast.lit(&state));
-        let fast = QuickState { power: Some(PowerMode::Performance), awake: true, dark: false };
+        assert!(!Quick::NightLight.lit(&state) && !Quick::Focus.lit(&state) && !Quick::Airplane.lit(&state));
+        let sys_on = QuickState { night_light: true, focus: true, airplane: true, ..state };
+        assert!(Quick::NightLight.lit(&sys_on) && Quick::Focus.lit(&sys_on) && Quick::Airplane.lit(&sys_on));
+        let fast = QuickState { power: Some(PowerMode::Performance), awake: true, dark: false, saver: false, ..Default::default() };
         assert!(Quick::Power.lit(&fast) && Quick::Awake.lit(&fast) && !Quick::Dark.lit(&fast));
         assert_eq!([Quick::Power.icon(&state), Quick::Power.icon(&fast), Quick::Power.icon(&QuickState { power: Some(PowerMode::Efficiency), ..state })], [L::Gauge, L::Zap, L::Leaf]);
         assert_eq!(Quick::Power.tip(&state, TR), "Güç modu: dengeli");
@@ -1543,6 +1834,16 @@ mod tests {
         }
         assert_eq!(Quick::ALL.iter().filter(|q| q.page().is_some()).count(), 4);
         assert_eq!(Quick::NightLight.page(), Some("ms-settings:nightlight"));
+        // energy saver holds the power mode: the button says so and opens energy saver's page instead of asking for a mode Windows
+        // would undo; the other buttons are not touched by it
+        let held = QuickState { saver: true, ..state };
+        assert_eq!((Quick::Power.icon(&held), Quick::Power.lit(&held)), (L::Leaf, true));
+        assert_eq!(Quick::Power.tip(&held, EN), "Power mode: energy saver is on");
+        assert_eq!(Quick::Power.page_at(&held), Some("ms-settings:batterysaver"));
+        assert_eq!(Quick::Power.page_at(&state), None, "without energy saver a press switches the mode itself");
+        for q in Quick::ALL.into_iter().filter(|q| *q != Quick::Power) {
+            assert_eq!(q.page_at(&held), q.page(), "{q:?}");
+        }
         // the parts that can be hidden have names in both languages too
         for part in PARTS {
             assert!(!part_name(part, TR).is_empty() && !part_name(part, EN).is_empty(), "{part}");
@@ -1621,10 +1922,13 @@ mod tests {
         assert_eq!(wifi_text(&wifi(Power::On, &[]), Some(&on_wifi), TR).subtitle, "Ev");
         assert_eq!(wifi_text(&wifi(Power::On, &[]), Some(&net(Link::Ethernet, Reach::Internet)), TR).subtitle, "Bağlı değil");
         // the symbol: off, on, the strength of the network it is on
-        assert_eq!(wifi_icon(&wifi(Power::Off, &[])), L::WifiOff);
-        assert_eq!(wifi_icon(&wifi(Power::On, &[("Komşu", 5, false)])), L::Wifi);
-        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 2, true)])), L::WifiLow);
-        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 5, true)])), L::Wifi);
+        assert_eq!(wifi_icon(&wifi(Power::Off, &[]), Some(&on_wifi)), L::WifiOff);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Komşu", 5, false)]), None), L::Wifi);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 2, true)]), None), L::WifiLow);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 5, true)]), None), L::Wifi);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[]), Some(&on_wifi)), L::WifiHigh);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Ev", 5, true)]), Some(&on_wifi)), L::WifiHigh);
+        assert_eq!(wifi_icon(&wifi(Power::On, &[("Yeni", 2, true)]), Some(&on_wifi)), L::WifiLow);
         assert_eq!([0u8, 1, 3, 5].map(signal_icon), [L::WifiZero, L::WifiLow, L::WifiHigh, L::Wifi]);
     }
 
@@ -1656,6 +1960,11 @@ mod tests {
         assert_eq!(network_text(&net(Link::Ethernet, Reach::Local), EN).subtitle, "No internet");
         assert_eq!(network_text(&net(Link::Cellular, Reach::Internet), EN).title, "Mobile data");
         assert_eq!(network_text(&net(Link::Other, Reach::Internet), TR).subtitle, "Bağlı");
+        // a train's Wi-Fi before its sign-in page: Windows' "Action needed", not a strength that reads as connected
+        let train = net(Link::WiFi { name: "Train".into(), bars: 4 }, Reach::SignIn);
+        assert_eq!(network_text(&train, TR).subtitle, "Wi-Fi · Eylem gerekiyor");
+        assert_eq!(network_text(&train, EN).subtitle, "Wi-Fi · Action needed");
+        assert_eq!(wired_text(true, Some(&net(Link::Ethernet, Reach::SignIn)), EN).subtitle, "Action needed");
     }
 
     #[test]
@@ -1671,6 +1980,79 @@ mod tests {
         assert!(!bluetooth_text(&bt(Power::Disabled, &[]), TR).active);
         // a radio that is off lists nobody even if a stale name were there
         assert_eq!(bluetooth_text(&bt(Power::Off, &["Kulaklık"]), TR).subtitle, "Kapalı");
+        // tile stays consistent while connecting with nothing else connected yet
+        assert_eq!(bluetooth_tile_text(&bt(Power::On, &[]), true, EN).subtitle, "Connecting…");
+        assert_eq!(bluetooth_tile_text(&bt(Power::On, &["Kulaklık"]), true, EN).subtitle, "Kulaklık");
+        assert_eq!(bluetooth_tile_text(&bt(Power::Off, &[]), true, EN).subtitle, "Off");
+    }
+
+    #[test]
+    fn bluetooth_busy_state_clears_as_soon_as_device_matches_target_state() {
+        use rf_win::sysstatus::bluetooth::Device;
+        let wait = 8_000;
+        let addr = "AA11BB22CC33";
+        // still waiting while disconnected and within timeout
+        assert_eq!(bt_busy_for(Some((addr, true, 500)), Some("aa11bb22cc33"), false, wait), Some(true));
+        // clears the instant the device is connected (or timeout elapses)
+        assert_eq!(bt_busy_for(Some((addr, true, 500)), Some(addr), true, wait), None);
+        assert_eq!(bt_busy_for(Some((addr, true, wait)), Some(addr), false, wait), None);
+        assert_eq!(bt_busy_for(Some((addr, true, 500)), Some("OTHER0000000"), false, wait), None);
+
+        let snap = |power, connected| BluetoothSnapshot {
+            available: true,
+            power,
+            devices: vec![Device { name: "Headset".into(), address: Some(addr.into()), connected, paired: true, audio: true, ..Default::default() }],
+            connected: if connected { vec!["Headset".into()] } else { Vec::new() },
+            version: None,
+        };
+        assert!(!bt_busy_done((addr, true, 500), &snap(Power::On, false), wait));
+        assert!(bt_busy_done((addr, true, 500), &snap(Power::On, true), wait), "reached target connected state");
+        assert!(bt_busy_done((addr, true, wait), &snap(Power::On, false), wait), "timed out");
+        assert!(bt_busy_done((addr, true, 500), &snap(Power::Off, false), wait), "radio turned off");
+        assert!(bt_busy_done(("MISSING00000", true, 500), &snap(Power::On, false), wait), "device vanished");
+        assert!(DETAIL_TWO_LINE_ROW_H >= 40.0 && DETAIL_TWO_LINE_ROW_H > DETAIL_ROW_H, "two-line Bluetooth row has room for both lines without clipping");
+    }
+
+    #[test]
+    fn the_battery_blocks_fill_stays_inside_its_rounded_corners() {
+        let (w, h, r) = (32.0f32, 16.0f32, 5.0f32);
+        // whether the rounded block covers a point
+        let inside = |x: f32, y: f32| {
+            let (cx, cy) = (x.clamp(r, w - r), y.clamp(r, h - r));
+            (x - cx).powi(2) + (y - cy).powi(2) <= r * r + 0.01
+        };
+        for fill_w in [0.5, 2.9, 3.5, 5.0, 12.0, 31.0, 32.0] {
+            let pts = battery_fill_outline(w, h, r, fill_w);
+            assert!(pts.len() >= 3, "{fill_w}: a shape");
+            for &(x, y) in &pts {
+                assert!(inside(x, y), "{fill_w}: ({x}, {y}) is outside the block");
+                assert!(x <= fill_w + 0.001, "{fill_w}: ({x}, {y}) is past the level");
+            }
+        }
+        // 9 %: a sliver, starting lower than the block's top where the corner curves away
+        let sliver = battery_fill_outline(w, h, r, 32.0 * 0.09);
+        let top = sliver.iter().map(|p| p.1).fold(f32::MAX, f32::min);
+        assert!(top > 0.5, "the sliver starts below the block's top ({top})");
+        assert!(battery_fill_outline(w, h, r, 0.0).is_empty());
+    }
+
+    #[test]
+    fn the_battery_block_fills_to_the_level_and_says_the_state_before_the_number() {
+        let full = battery_block(&bat(Some(80), false, true, false));
+        assert_eq!(full, BatteryBlock { fill: 0.8, number: "80".into(), glyph: Some(L::Plug), tone: BatteryTone::Plain });
+        let charging = battery_block(&bat(Some(45), true, true, false));
+        assert_eq!((charging.glyph, charging.tone), (Some(L::Zap), BatteryTone::Charging));
+        let low = battery_block(&bat(Some(12), false, false, false));
+        assert_eq!((low.glyph, low.tone, low.number.as_str()), (Some(L::TriangleAlert), BatteryTone::Critical, "12"));
+        assert_eq!(battery_block(&bat(Some(30), false, false, true)).glyph, Some(L::Leaf));
+        // all but empty with battery saver on (Windows turns it on by itself): the "!" and not the leaf
+        assert_eq!(battery_block(&bat(Some(9), false, false, true)).glyph, Some(L::TriangleAlert));
+        // low but not yet red keeps the leaf
+        assert_eq!(battery_block(&bat(Some(20), false, false, true)).glyph, Some(L::Leaf));
+        // charging at a low level is the bolt
+        assert_eq!(battery_block(&bat(Some(11), true, true, false)).glyph, Some(L::Zap));
+        let unknown = battery_block(&bat(None, false, true, false));
+        assert_eq!((unknown.fill, unknown.number.as_str()), (0.0, ""));
     }
 
     #[test]
@@ -1688,12 +2070,23 @@ mod tests {
     }
 
     #[test]
+    fn the_media_card_waits_for_the_next_track() {
+        use rf_win::sysstatus::media::MediaSnapshot;
+        let none = MediaSnapshot { available: true, ..Default::default() };
+        let some = MediaSnapshot { available: true, session: Some(MediaSession { app: "Chrome".into(), title: "Song".into(), artist: "Artist".into(), playing: true, can_previous: true, can_next: true, can_toggle: true, can_seek: true, artwork: None }), ..Default::default() };
+        assert!(waits_for_media(true, &none), "the session ended: the next track's comes in a moment");
+        assert!(!waits_for_media(true, &some), "the next track is there: shown at once");
+        assert!(!waits_for_media(false, &none), "nothing was shown: nothing to keep");
+        assert!(!waits_for_media(true, &MediaSnapshot::default()), "no media service");
+    }
+
+    #[test]
     fn the_sound_card_and_the_media_card_have_their_lines() {
         let s = AudioSnapshot { available: true, volume: 0.5, device: "Hoparlör".into(), ..Default::default() };
         assert_eq!(sound_device_text(&s, TR), "Hoparlör");
         assert_eq!(sound_device_text(&AudioSnapshot { available: true, ..Default::default() }, TR), "Ses aygıtı");
         assert_eq!(sound_device_text(&AudioSnapshot { available: true, ..Default::default() }, EN), "Sound device");
-        let m = MediaSession { app: "Spotify".into(), title: "Şarkı".into(), artist: "Sanatçı".into(), playing: true, can_previous: true, can_next: true, can_toggle: true, artwork: None };
+        let m = MediaSession { app: "Spotify".into(), title: "Şarkı".into(), artist: "Sanatçı".into(), playing: true, can_previous: true, can_next: true, can_toggle: true, can_seek: true, artwork: None };
         assert_eq!(media_lines(&m, TR), ("Spotify".into(), "Şarkı".into(), "Sanatçı".into()));
         let untitled = MediaSession { title: " ".into(), artist: "x".into(), ..m.clone() };
         assert_eq!(media_lines(&untitled, TR), ("Spotify".into(), "Spotify".into(), String::new()));
@@ -1722,6 +2115,9 @@ mod tests {
         assert_eq!(battery_icon(&bat(Some(50), false, false, false)), L::BatteryMedium);
         assert_eq!(battery_icon(&bat(Some(95), false, false, false)), L::BatteryFull);
         assert_eq!(battery_icon(&bat(Some(5), true, true, false)), L::BatteryCharging, "charging wins over low");
+        for percent in [5, 80, 100] {
+            assert_eq!(battery_icon(&bat(Some(percent), false, true, false)), L::BatteryPlugged, "in, and not filling: its own picture (issue 6490)");
+        }
         assert_eq!(battery_icon(&bat(None, false, false, false)), L::Battery);
     }
 
@@ -1802,8 +2198,9 @@ mod tests {
     fn every_turkish_text_the_model_uses_has_an_english_pair() {
         // (tr_en panics on a missing pair; this walks every state)
         for link in [Link::Disconnected, Link::Ethernet, Link::WiFi { name: "a".into(), bars: 4 }, Link::Cellular, Link::Other] {
-            for reach in [Reach::None, Reach::Local, Reach::Internet] {
+            for reach in [Reach::None, Reach::Local, Reach::SignIn, Reach::Internet] {
                 let _ = network_text(&net(link.clone(), reach), EN);
+                let _ = network_rows(&net(link.clone(), reach), EN);
             }
         }
         for p in [Power::Off, Power::On, Power::Disabled] {
@@ -1816,13 +2213,13 @@ mod tests {
             let _ = signal_word(bars, EN);
         }
         let _ = sound_device_text(&AudioSnapshot::default(), EN);
-        let _ = media_lines(&MediaSession { app: String::new(), title: String::new(), artist: String::new(), playing: false, can_previous: false, can_next: false, can_toggle: false, artwork: None }, EN);
+        let _ = media_lines(&MediaSession { app: String::new(), title: String::new(), artist: String::new(), playing: false, can_previous: false, can_next: false, can_toggle: false, can_seek: false, artwork: None }, EN);
     }
 }
 
 #[cfg(test)]
 mod mixer_tests {
-    use super::{Detail, detail_rows, mixer_rows, mixer_slot};
+    use super::{Detail, detail_rows, mixer_rows, mixer_set, mixer_slot};
 
     /// The mixer opens from the sound card like the lists of devices, and its rows are the devices' sections.
     #[test]
@@ -1842,6 +2239,16 @@ mod mixer_tests {
         assert_eq!(all, [Some((0, None)), Some((0, Some(0))), Some((0, Some(1))), Some((1, None)), Some((2, None)), Some((2, Some(0))), None]);
         assert_eq!(mixer_slot(&[], 0), None);
         assert_eq!(mixer_slot(&[0], 1), None);
+    }
+
+    /// A program's level set in the mixer stays when the next program's slider is moved, and a slider moved again has its newest.
+    #[test]
+    fn a_level_set_in_the_mixer_stays_when_the_next_slider_is_moved() {
+        let mut set = Vec::new();
+        mixer_set(&mut set, "first", 0.4);
+        mixer_set(&mut set, "second", 0.7);
+        mixer_set(&mut set, "second", 0.6);
+        assert_eq!(set, [("first", 0.4), ("second", 0.6)]);
     }
 }
 
