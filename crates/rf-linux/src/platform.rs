@@ -5569,9 +5569,29 @@ pub mod recycle {
         pub fn new(_keys: &[String]) -> Self { Self }
     }
     impl crate::organize::Recycler for ShellBin {
-        fn can_recycle(&self, _path: &Path) -> bool { false }
-        fn recycle(&self, _paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
-            anyhow::bail!("trash not implemented on Linux yet")
+        fn can_recycle(&self, _path: &Path) -> bool { Trash::from_env().is_some() }
+        fn recycle(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+            let Some(t) = Trash::from_env() else { anyhow::bail!("no trash folder") };
+            t.ensure_dirs()?;
+            let results = t.trash(paths);
+            let mut out = Vec::new();
+            let mut first_err = None;
+            for (orig, res) in results {
+                match res {
+                    Ok(trashed) => out.push((orig, trashed)),
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                }
+            }
+            if out.is_empty()
+                && let Some(e) = first_err
+            {
+                return Err(e.into());
+            }
+            Ok(out)
         }
     }
     impl rf_core::recycle_bin::BinBackend for ShellBin {
