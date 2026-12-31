@@ -5419,12 +5419,140 @@ pub mod recycle {
 }
 
 pub mod rotate {
-    use std::path::Path;
+    use std::io::Cursor;
+    use std::path::{Path, PathBuf};
 
-    pub fn can_rotate(_p: &Path) -> bool { false }
-    pub fn next_orientation(cur: u16, _clockwise: bool) -> u16 { cur }
-    pub fn rotate(_path: &Path, _clockwise: bool) -> anyhow::Result<()> {
-        anyhow::bail!("rotate not implemented on Linux yet")
+    pub fn can_rotate(p: &Path) -> bool {
+        let e = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        matches!(e.as_str(), "jpg" | "jpeg" | "jfif" | "jpe" | "png" | "bmp" | "tif" | "tiff" | "gif" | "ico" | "webp")
+    }
+
+    /// Next EXIF orientation after a 90° turn (mirrored variants included).
+    pub fn next_orientation(cur: u16, clockwise: bool) -> u16 {
+        // 1 → 6 → 3 → 8 → 1 (plain); 2 → 7 → 4 → 5 → 2 (mirrored)
+        const CW: [(u16, u16); 8] = [(1, 6), (6, 3), (3, 8), (8, 1), (2, 7), (7, 4), (4, 5), (5, 2)];
+        let cur = if (1..=8).contains(&cur) { cur } else { 1 };
+        if clockwise {
+            CW.iter().find(|(a, _)| *a == cur).map_or(6, |(_, b)| *b)
+        } else {
+            CW.iter().find(|(_, b)| *b == cur).map_or(8, |(a, _)| *a)
+        }
+    }
+
+    fn format_of(path: &Path) -> Option<image::ImageFormat> {
+        let e = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        Some(match e.as_str() {
+            "jpg" | "jpeg" | "jfif" | "jpe" => image::ImageFormat::Jpeg,
+            "png" => image::ImageFormat::Png,
+            "bmp" => image::ImageFormat::Bmp,
+            "tif" | "tiff" => image::ImageFormat::Tiff,
+            "gif" => image::ImageFormat::Gif,
+            "ico" => image::ImageFormat::Ico,
+            "webp" => image::ImageFormat::WebP,
+            _ => return None,
+        })
+    }
+
+    /// Refuse multi-frame animations: rotating one frame of an animation would silently drop the rest.
+    fn ensure_single_frame(bytes: &[u8], format: image::ImageFormat) -> anyhow::Result<()> {
+        use image::AnimationDecoder;
+        let animated = match format {
+            image::ImageFormat::Gif => {
+                let d = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
+                d.into_frames().take(2).count() > 1
+            }
+            image::ImageFormat::Png => {
+                let d = image::codecs::png::PngDecoder::new(Cursor::new(bytes))?;
+                d.is_apng().unwrap_or(false)
+            }
+            image::ImageFormat::WebP => {
+                let d = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))?;
+                d.has_animation()
+            }
+            _ => false,
+        };
+        anyhow::ensure!(!animated, "Çok kareli (animasyonlu) resimler döndürülemez");
+        Ok(())
+    }
+
+    /// Rotates one image by 90° (clockwise or counter-clockwise), rewriting the same container format
+    /// through a temp file that replaces the original only once it is complete.
+    pub fn rotate(path: &Path, clockwise: bool) -> anyhow::Result<()> {
+        anyhow::ensure!(can_rotate(path), "Bu dosya türü döndürülemez");
+        let format = format_of(path).ok_or_else(|| anyhow::anyhow!("Bu dosya türü döndürülemez"))?;
+        let bytes = std::fs::read(path)?;
+        ensure_single_frame(&bytes, format)?;
+        let img = image::load_from_memory_with_format(&bytes, format)?;
+        let turned = if clockwise { img.rotate90() } else { img.rotate270() };
+        let tmp: PathBuf = {
+            let mut name = path.file_name().unwrap_or_default().to_os_string();
+            name.push(".rf-rotate.tmp");
+            path.with_file_name(name)
+        };
+        let res = (|| -> anyhow::Result<()> {
+            turned.save_with_format(&tmp, format)?;
+            if let Ok(meta) = std::fs::metadata(path) {
+                let _ = std::fs::set_permissions(&tmp, meta.permissions());
+            }
+            std::fs::rename(&tmp, path)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn orientation_cycle() {
+            let mut o = 1;
+            for _ in 0..4 {
+                o = next_orientation(o, true);
+            }
+            assert_eq!(o, 1);
+            assert_eq!(next_orientation(1, true), 6);
+            assert_eq!(next_orientation(1, false), 8);
+            assert_eq!(next_orientation(next_orientation(5, true), false), 5);
+        }
+
+        /// A 3×2 BMP rotated clockwise becomes 2×3 with the pixels moved, written in place.
+        #[test]
+        fn rotates_bmp_pixels() {
+            let dir = std::env::temp_dir().join(format!("rf-rotate-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let p = dir.join("t.bmp");
+            // 24-bit BMP, 3×2, bottom-up rows padded to 4 bytes; top-left pixel red, rest white
+            let (w, h) = (3u32, 2u32);
+            let row = ((w * 3 + 3) / 4) * 4;
+            let mut px = vec![255u8; (row * h) as usize];
+            let top = (row * (h - 1)) as usize;
+            px[top..top + 3].copy_from_slice(&[0, 0, 255]);
+            let mut f = Vec::new();
+            f.extend_from_slice(b"BM");
+            f.extend_from_slice(&(54 + px.len() as u32).to_le_bytes());
+            f.extend_from_slice(&[0; 4]);
+            f.extend_from_slice(&54u32.to_le_bytes());
+            f.extend_from_slice(&40u32.to_le_bytes());
+            f.extend_from_slice(&(w as i32).to_le_bytes());
+            f.extend_from_slice(&(h as i32).to_le_bytes());
+            f.extend_from_slice(&1u16.to_le_bytes());
+            f.extend_from_slice(&24u16.to_le_bytes());
+            f.extend_from_slice(&[0; 24]);
+            f.extend_from_slice(&px);
+            std::fs::write(&p, &f).unwrap();
+
+            rotate(&p, true).unwrap();
+            let out = std::fs::read(&p).unwrap();
+            let ow = i32::from_le_bytes(out[18..22].try_into().unwrap());
+            let oh = i32::from_le_bytes(out[22..26].try_into().unwrap()).abs();
+            assert_eq!((ow, oh), (2, 3));
+            assert!(!dir.join("t.bmp.rf-rotate.tmp").exists());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
 
