@@ -276,7 +276,7 @@ pub mod apps {
         Direct::Nothing
     }
     pub fn direct_way_of(_app: &App) -> Direct { Direct::Nothing }
-    pub fn launch_directly_for_probe(_app: &App) -> anyhow::Result<()> { anyhow::bail!("not implemented on Linux yet") }
+    pub fn launch_directly_for_probe(app: &App) -> anyhow::Result<()> { launch(app) }
 
     /// The folders applications' `.desktop` entries are read from: the user's first, then the system's (XDG Base Directory).
     fn data_dirs() -> Vec<PathBuf> {
@@ -1253,7 +1253,28 @@ pub mod fileactions {
         if worked { Ok(()) } else { Err(first_error.unwrap_or_else(|| anyhow::anyhow!("the wallpaper was not set"))) }
     }
 
-    pub fn install_font_for_user(_path: &Path) -> anyhow::Result<PathBuf> { anyhow::bail!("not implemented on Linux yet") }
+    /// Installs a font for the current user: copies it into the XDG user fonts folder
+    /// (`$XDG_DATA_HOME/fonts`, usually `~/.local/share/fonts`) and refreshes fontconfig when
+    /// `fc-cache` is available. Returns where the font was put.
+    pub fn install_font_for_user(path: &Path) -> anyhow::Result<PathBuf> {
+        anyhow::ensure!(path.is_file(), "{} is not a font file", path.display());
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local").join("share")))
+            .ok_or_else(|| anyhow::anyhow!("neither XDG_DATA_HOME nor HOME is set"))?;
+        let dir = base.join("fonts");
+        std::fs::create_dir_all(&dir)?;
+        let name = path.file_name().ok_or_else(|| anyhow::anyhow!("invalid file name"))?;
+        let dest = dir.join(name);
+        if !dest.exists() {
+            std::fs::copy(path, &dest)?;
+        }
+        if crate::on_path("fc-cache") {
+            let _ = std::process::Command::new("fc-cache").arg("-f").arg(&dir).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        }
+        Ok(dest)
+    }
 
     #[cfg(test)]
     mod wallpaper_tests {
@@ -1465,8 +1486,11 @@ pub mod fileops {
     }
 
     pub fn set_dialog_owner(_hwnd: isize) {}
-    pub fn shell_copy(_sources: &[PathBuf], _dest_dir: &Path, _flags: u32) -> anyhow::Result<()> {
-        anyhow::bail!("not implemented on Linux yet")
+    pub fn shell_copy(sources: &[PathBuf], dest_dir: &Path, _flags: u32) -> anyhow::Result<()> {
+        anyhow::ensure!(dest_dir.is_dir(), "{} is not a folder", dest_dir.display());
+        let tracker = quiet();
+        crate::ops::transfer(Transfer::Copy, sources, dest_dir, &tracker)?;
+        Ok(())
     }
     fn quiet() -> Tracker { Tracker::new(Box::new(|_, _, _| {}), Arc::new(AtomicBool::new(false))) }
     pub fn transfer(kind: Transfer, sources: &[PathBuf], dest_dir: &Path) -> anyhow::Result<bool> {
@@ -1562,8 +1586,11 @@ pub mod fileops {
         std::fs::create_dir(&p)?;
         Ok(p)
     }
-    pub fn new_folder_in_shell(_parsing: &str, _name: &str) -> anyhow::Result<bool> {
-        anyhow::bail!("shell folders are not implemented on Linux yet")
+    pub fn new_folder_in_shell(parsing: &str, name: &str) -> anyhow::Result<bool> {
+        let dir = Path::new(parsing);
+        anyhow::ensure!(dir.is_dir(), "{} is not a folder", dir.display());
+        new_folder(dir, name)?;
+        Ok(true)
     }
     pub fn new_text_file(dir: &Path, name: &str) -> anyhow::Result<PathBuf> {
         let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
@@ -6342,9 +6369,21 @@ pub mod shell {
         let args = opener[1..].iter().map(std::ffi::OsStr::new).chain(std::iter::once(path.as_os_str()));
         spawn_detached(Path::new(opener[0]), args, None)
     }
-    pub fn open_with(_path: &Path) -> anyhow::Result<()> { anyhow::bail!("open_with not implemented on Linux yet") }
-    pub fn open_with_dialog(_owner: isize, _path: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("open_with_dialog not implemented on Linux yet")
+    /// Opens a file with the program the desktop's "Open with" list puts first for its type; when
+    /// the desktop names none (or the file has no extension), falls back to the default opener.
+    /// Linux has no separate Open With chooser dialog we can show from here, so the context menu's
+    /// own list of handlers is the chooser.
+    pub fn open_with(path: &Path) -> anyhow::Result<()> {
+        let items = vec![path.to_path_buf()];
+        if let Some(ext) = crate::openwith::ext_for_items(&items)
+            && let Some(app) = crate::openwith::handlers(&ext).into_iter().next()
+        {
+            return crate::openwith::invoke(&ext, &app.id, &items);
+        }
+        open(path)
+    }
+    pub fn open_with_dialog(_owner: isize, path: &Path) -> anyhow::Result<()> {
+        open_with(path)
     }
     pub fn properties(_path: &Path) -> anyhow::Result<()> { Ok(()) }
     /// Starts a program with a command line of its own (split as a shell would, quotes kept together) in `dir`.
@@ -6428,8 +6467,26 @@ pub mod shell {
         });
         Ok(())
     }
-    pub fn open_terminal_admin(_dir: &Path) -> anyhow::Result<()> {
-        anyhow::bail!("open_terminal_admin not implemented on Linux yet")
+    pub fn open_terminal_admin(dir: &Path) -> anyhow::Result<()> {
+        // pkexec asks the desktop's polkit agent for the user's password, then starts the terminal
+        // as root. There is no UAC equivalent we can call directly; without pkexec say so plainly.
+        anyhow::ensure!(crate::on_path("pkexec"), "pkexec is needed to open a terminal as administrator (install polkit)");
+        let wanted = std::env::var("TERMINAL").ok();
+        let installed = |p: &str| if p.contains('/') { Path::new(p).is_file() } else { crate::on_path(p) };
+        let program = terminal_program(wanted.as_deref(), &installed).ok_or_else(|| anyhow::anyhow!("no terminal found (set $TERMINAL)"))?;
+        let mut cmd = std::process::Command::new("pkexec");
+        cmd.arg(&program).args(terminal_args(&program, dir)).current_dir(dir);
+        // pkexec keeps only a few variables; pass the display through so the new terminal has a screen
+        for key in ["DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS"] {
+            if let Some(v) = std::env::var_os(key) {
+                cmd.env(key, v);
+            }
+        }
+        let mut child = cmd.spawn().map_err(|e| anyhow::anyhow!("pkexec: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     }
     pub fn resolve_shell_path(_s: &str) -> Option<PathBuf> { None }
 
