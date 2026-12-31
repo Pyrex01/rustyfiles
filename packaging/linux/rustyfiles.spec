@@ -14,7 +14,7 @@ Source3:        rustyfiles.png
 Source4:        rustyfiles.svg
 Source5:        copyright
 
-BuildArch:      x86_64
+# Built for the host architecture (x86_64 or aarch64 on the release runners).
 # Loaded at run time, so rpm does not find them by itself: the Vulkan loader and Wayland/EGL for drawing,
 # and a font (with none at all the window cannot start). File and font() names work on Fedora and openSUSE.
 Requires:       libvulkan.so.1()(64bit)
@@ -41,20 +41,24 @@ install -d %{buildroot}%{_bindir}
 install -m 0755 %{SOURCE0} %{buildroot}%{_bindir}/rustyfiles
 install -m 0755 %{SOURCE1} %{buildroot}%{_bindir}/directlook
 install -d %{buildroot}%{_datadir}/applications
-install -m 0644 %{SOURCE2} %{buildroot}%{_datadir}/applications/rustyfiles.desktop
+install -m 0644 %{SOURCE2} %{buildroot}%{_datadir}/applications/com.rustyfiles.linux.desktop
 install -d %{buildroot}%{_datadir}/icons/hicolor/256x256/apps
 install -m 0644 %{SOURCE3} %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/rustyfiles.png
+install -m 0644 %{SOURCE3} %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/com.rustyfiles.linux.png
 install -d %{buildroot}%{_datadir}/icons/hicolor/scalable/apps
 install -m 0644 %{SOURCE4} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/rustyfiles.svg
+install -m 0644 %{SOURCE4} %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/com.rustyfiles.linux.svg
 install -d %{buildroot}%{_datadir}/doc/rustyfiles
 install -m 0644 %{SOURCE5} %{buildroot}%{_datadir}/doc/rustyfiles/copyright
 
 %files
 %{_bindir}/rustyfiles
 %{_bindir}/directlook
-%{_datadir}/applications/rustyfiles.desktop
+%{_datadir}/applications/com.rustyfiles.linux.desktop
 %{_datadir}/icons/hicolor/256x256/apps/rustyfiles.png
+%{_datadir}/icons/hicolor/256x256/apps/com.rustyfiles.linux.png
 %{_datadir}/icons/hicolor/scalable/apps/rustyfiles.svg
+%{_datadir}/icons/hicolor/scalable/apps/com.rustyfiles.linux.svg
 %{_datadir}/doc/rustyfiles/copyright
 
 %changelog
